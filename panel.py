@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-لوحة تيرمكس (v0.5) - أقسام، تحميل، ملفات، فحص مواقع، أزرار خاصة
+لوحة تيرمكس (v0.6) - أقسام، تحميل، ملفات، فحص مواقع، سحب + تلخيص بالذكاء الاصطناعي (Gemini)
 تشغيل:  python panel.py                 (أزرار محددة فقط)
         python panel.py --allow-shell   (يفعّل خانة الأمر الحر)
 بايثون فقط، بدون أي مكتبة إضافية.
@@ -17,7 +17,7 @@ HOME = os.path.expanduser("~")
 SCRIPTS = os.path.join(HOME, "panel-scripts")
 SCRAPED = os.path.join(HOME, "panel-scraped")
 for _d in (SCRIPTS, SCRAPED): os.makedirs(_d, exist_ok=True)
-DIRS = {"scripts": (SCRIPTS, (".py", ".sh")), "scraped": (SCRAPED, (".txt", ".json", ".csv"))}
+DIRS = {"scripts": (SCRIPTS, (".py", ".sh")), "scraped": (SCRAPED, (".txt", ".json", ".csv", ".md"))}
 JOBS, LOCK = {}, threading.Lock()
 
 RE_TARGET = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-:/]{0,99}$")   # لا يبدأ بـ - ولا رموز shell
@@ -51,7 +51,131 @@ def scrape_cmd(p):
     try: pages = max(1, int(p.get("pages") or 30))
     except ValueError: raise ValueError("عدد الصفحات يجب أن يكون رقماً")
     find = str(p.get("find", ""))[:200]
-    return [sys.executable, "-u", os.path.abspath(__file__), "--scrape", url, mode, what, str(pages), find]
+    task = p.get("ai") if p.get("ai") in AI_TASKS else "-"
+    if task != "-" and not ai_key(): raise ValueError("التلخيص التلقائي يحتاج مفتاح Gemini: احفظه أولاً في قسم «🤖 الذكاء الاصطناعي» أسفل صفحة السحب")
+    return [sys.executable, "-u", os.path.abspath(__file__), "--scrape", url, mode, what, str(pages), find, task]
+
+# =================== الذكاء الاصطناعي (Gemini) ===================
+# المفتاح يُحفظ على هاتفك فقط (ملف صلاحياته 600) أو يُقرأ من متغير البيئة GEMINI_API_KEY، ولا يُكتب أبداً في الكود أو في سطر الأمر.
+SECRET = os.path.join(HOME, ".config", "termux-panel-secret.json")
+AI_TASKS = {
+ "summary":  ("ملخص", "لخّص المحتوى التالي بالعربية في فقرات قصيرة وواضحة. ابدأ بسطر واحد يقول عن ماذا تتحدث الصفحة، ثم أهم ما فيها."),
+ "points":   ("أهم النقاط", "استخرج أهم النقاط والمعلومات من المحتوى التالي بالعربية كقائمة نقاط مرتبة حسب الأهمية. اذكر الأرقام والتواريخ والأسماء المهمة كما هي."),
+ "data":     ("بيانات منظمة", "استخرج البيانات المنظمة من المحتوى التالي (مثل المنتجات والأسعار، الأشخاص والأدوار، الأحداث والتواريخ، وسائل التواصل). اعرضها كجدول Markdown واحد أو أكثر بعناوين أعمدة واضحة. لا تخترع قيماً غير موجودة في النص."),
+ "ask":      ("سؤال", "أجب عن سؤال المستخدم بالعربية بالاعتماد على المحتوى التالي فقط. إذا لم تجد الإجابة في المحتوى فقل ذلك بوضوح."),
+}
+AI_MODELS = ("gemini-flash-latest", "gemini-flash-lite-latest", "gemini-pro-latest")
+
+def ai_key():
+    k = os.environ.get("GEMINI_API_KEY", "").strip()
+    if k: return k
+    try:
+        with open(SECRET, encoding="utf-8") as f: return str(json.load(f).get("gemini", "")).strip()
+    except Exception: return ""
+
+def ai_key_save(k):
+    os.makedirs(os.path.dirname(SECRET), exist_ok=True)
+    if not k:
+        if os.path.exists(SECRET): os.remove(SECRET)
+        return
+    fd = os.open(SECRET, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f: json.dump({"gemini": k}, f)
+    os.chmod(SECRET, 0o600)
+
+def ai_cmd(p):
+    task = p.get("task") if p.get("task") in AI_TASKS else "summary"
+    q = str(p.get("q", "")).strip()[:1000]
+    if task == "ask" and not q: raise ValueError("اكتب سؤالك أولاً")
+    if not ai_key(): raise ValueError("احفظ مفتاح Gemini أولاً (خطوة 1 في قسم الذكاء الاصطناعي)")
+    return [sys.executable, "-u", os.path.abspath(__file__), "--ai", file_path(p, "scraped"), task, q or "-"]
+
+def ai_model():
+    m = cfg_load().get("model")
+    return m if m in AI_MODELS else AI_MODELS[0]
+
+def gemini(prompt, model, key):
+    """طلب واحد لـ generateContent مع إعادة المحاولة عند الضغط (429/503)."""
+    import time
+    from urllib.request import Request, urlopen
+    from urllib.error import HTTPError, URLError
+    base = os.environ.get("GEMINI_BASE", "https://generativelanguage.googleapis.com")
+    body = json.dumps({"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                       "generationConfig": {"temperature": 0.3}}).encode()
+    for attempt in range(4):
+        try:
+            r = urlopen(Request(f"{base}/v1beta/models/{model}:generateContent", data=body, method="POST",
+                                headers={"Content-Type": "application/json", "x-goog-api-key": key}), timeout=180)
+            d = json.load(r)
+            c = (d.get("candidates") or [{}])[0]
+            txt = "".join(x.get("text", "") for x in (c.get("content") or {}).get("parts", []))
+            if not txt:
+                why = c.get("finishReason") or (d.get("promptFeedback") or {}).get("blockReason") or "رد فارغ"
+                raise RuntimeError(f"لم يرجع النموذج نصاً ({why})")
+            return txt.strip()
+        except HTTPError as e:
+            try: msg = json.load(e).get("error", {}).get("message", "")
+            except Exception: msg = ""
+            if e.code in (429, 500, 503) and attempt < 3:
+                wait = 5 * (attempt + 1)
+                print(f"   ⏳ الخادم مشغول ({e.code})، أعيد المحاولة بعد {wait} ثوانٍ…", flush=True); time.sleep(wait); continue
+            hint = {400: "المفتاح أو الطلب غير صالح", 403: "المفتاح لا يملك صلاحية (تأكد أنه مفتاح Gemini API مفعّل)",
+                    404: "اسم النموذج غير موجود، جرّب نموذجاً آخر من القائمة", 429: "تجاوزت حد الاستخدام المجاني، انتظر قليلاً أو غداً"}.get(e.code, "")
+            raise RuntimeError(f"خطأ {e.code}: {hint} {('— ' + msg[:300]) if msg else ''}".strip())
+        except URLError as e:
+            if attempt < 2: time.sleep(3); continue
+            raise RuntimeError(f"تعذر الاتصال بـ Gemini: {e.reason}")
+
+def ai_text_from(path):
+    """يحوّل ملف نتيجة السحب إلى نص نظيف مختصر للنموذج."""
+    if path.endswith(".json"):
+        with open(path, encoding="utf-8") as f: pages = json.load(f)
+        parts = []
+        for pg in pages if isinstance(pages, list) else []:
+            s = f"=== صفحة: {pg.get('title') or ''}\nالرابط: {pg.get('url', '')}\n"
+            if pg.get("description"): s += f"الوصف: {pg['description']}\n"
+            if pg.get("headings"): s += "العناوين:\n" + "\n".join(pg["headings"][:80]) + "\n"
+            for n, t in enumerate(pg.get("tables", [])[:10], 1): s += f"جدول {n}:\n" + "\n".join(" | ".join(r) for r in t[:200]) + "\n"
+            if pg.get("emails"): s += "إيميلات: " + ", ".join(pg["emails"][:50]) + "\n"
+            if pg.get("phones"): s += "أرقام: " + ", ".join(pg["phones"][:50]) + "\n"
+            s += "النص:\n" + str(pg.get("text", ""))
+            parts.append(s)
+        return "\n\n".join(parts)
+    with open(path, encoding="utf-8", errors="replace") as f: return f.read()
+
+def ai_main(path, task, q):
+    from datetime import datetime
+    key = ai_key()
+    if not key: print("✖ لا يوجد مفتاح Gemini محفوظ."); return 2
+    model = ai_model()
+    label, instr = AI_TASKS[task]
+    text = ai_text_from(path)
+    if not text.strip(): print("✖ الملف فارغ، لا يوجد ما ألخصه."); return 1
+    CH = 150_000          # تقريباً ~40 ألف رمز لكل جزء
+    chunks = [text[i:i + CH] for i in range(0, len(text), CH)][:12]
+    if len(text) > CH * 12: print(f"⚠ النص طويل جداً ({len(text):,} حرف)؛ سأستخدم أول {CH*12:,} حرف فقط.")
+    qline = f"\n\nسؤال المستخدم: {q}" if task == "ask" else ""
+    print(f"🤖 {label} بواسطة {model}\n   الملف: {os.path.basename(path)} | الحجم: {len(text):,} حرف | الأجزاء: {len(chunks)}\n", flush=True)
+    try:
+        if len(chunks) == 1:
+            result = gemini(f"{instr}{qline}\n\n----- المحتوى -----\n{chunks[0]}", model, key)
+        else:
+            notes = []
+            for i, ch in enumerate(chunks, 1):
+                if i > 1: __import__("time").sleep(2)   # تهدئة بسيطة لحدود الطلبات المجانية
+                print(f"   ⏳ الجزء {i}/{len(chunks)}…", flush=True)
+                notes.append(gemini(f"هذا الجزء {i} من {len(chunks)} من محتوى طويل. {instr}{qline}\nكن مختصراً واحتفظ بكل المعلومات المهمة.\n\n----- المحتوى -----\n{ch}", model, key))
+            print("   🧩 أجمع الأجزاء في نتيجة واحدة…", flush=True)
+            result = gemini(f"هذه نتائج جزئية من أجزاء نفس المحتوى. ادمجها في نتيجة واحدة متماسكة بدون تكرار. المهمة الأصلية: {instr}{qline}\n\n" +
+                            "\n\n".join(f"--- نتيجة الجزء {i} ---\n{n}" for i, n in enumerate(notes, 1)), model, key)
+    except RuntimeError as e:
+        print(f"✖ {e}"); return 1
+    print("=" * 40 + "\n" + result + "\n" + "=" * 40)
+    base = re.sub(r"(-table\d+)?\.(json|txt|csv|md)$", "", os.path.basename(path))
+    out = os.path.join(SCRAPED, f"{base}-ai-{task}-{datetime.now().strftime('%H%M%S')}.md")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(f"# {label}\n\n- المصدر: {os.path.basename(path)}\n- النموذج: {model}\n" + (f"- السؤال: {q}\n" if task == "ask" else "") + f"\n{result}\n")
+    print(f"\n💾 حُفظ في: {out}")
+    return 0
 
 sh = lambda c: ["bash", "-c", c]
 
@@ -150,7 +274,7 @@ def default_dl():
 CFG = os.path.join(HOME, ".config", "termux-panel.json")
 BTNS = os.path.join(HOME, "panel-buttons.json")
 SELF = [sys.executable, "-u", os.path.abspath(__file__)]
-LONG = {"yt", "scrape", "fast", "hosts", "services", "update", "install", "ytinstall", "speed", "largest", "findf", "zip", "unzip"}
+LONG = {"yt", "scrape", "ai", "fast", "hosts", "services", "update", "install", "ytinstall", "speed", "largest", "findf", "zip", "unzip"}
 PKG = {"dig": "dnsutils"}
 
 def cfg_load():
@@ -428,6 +552,7 @@ ACTIONS = {
  "install": ("hidden", "تثبيت", "", None,
              lambda p: ["pkg", "install", "-y", (lambda v: v if RE_PKG.match(v) else (_ for _ in ()).throw(ValueError("اسم حزمة غير صالح")))(str(p.get("pkg", "")))]),
  "scrape":  ("hidden", "سحب", "", None, scrape_cmd),
+ "ai":      ("hidden", "تلخيص بالذكاء الاصطناعي", "", None, ai_cmd),
  "yt":      ("hidden", "تحميل", "", None, ytdlp_cmd),
  "ytinstall": ("hidden", "تثبيت yt-dlp", "", None, lambda p: [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"]),
  "script":  ("hidden", "سكربت", "", None,
@@ -479,6 +604,7 @@ class H(BaseHTTPRequestHandler):
                                        tools={t: shutil.which(t) is not None for t in ("yt-dlp", "ffmpeg", "termux-notification")},
                                        custom=[dict(id=f"c:{i}", title=str(b["title"]), hint=str(b.get("hint", "")), confirm=bool(b.get("confirm"))) for i, b in enumerate(cb)],
                                        cerr=cerr, btns=BTNS, cfg={k: cfg.get(k) for k in ("q", "embed", "share_mode")},
+                                       ai=dict(key=bool(ai_key()), env=bool(os.environ.get("GEMINI_API_KEY")), model=ai_model(), models=list(AI_MODELS)),
                                        dl=(dl if dl and os.path.isdir(dl) else root), dlrel=(rel(dl if dl and os.path.isdir(dl) else root) if root else None)))
         if r == "/api/dirs":
             root = shared_root()
@@ -506,8 +632,14 @@ class H(BaseHTTPRequestHandler):
                 if d.get("q") in QUAL: upd["q"] = d["q"]
                 if "embed" in d: upd["embed"] = bool(d["embed"])
                 if d.get("share_mode") in ("video", "mp3"): upd["share_mode"] = d["share_mode"]
+                if d.get("model") in AI_MODELS: upd["model"] = d["model"]
                 cfg_save(upd); return self.send(200, {"ok": True})
             except (ValueError, OSError) as e: return self.send(400, {"error": str(e)})
+        if r == "/api/aikey":
+            k = str(d.get("key", "")).strip()
+            if k and not re.match(r"^[A-Za-z0-9_\-]{20,200}$", k): return self.send(400, {"error": "شكل المفتاح غير صحيح (انسخه كاملاً بدون مسافات)"})
+            try: ai_key_save(k); return self.send(200, {"ok": True, "saved": bool(k)})
+            except OSError as e: return self.send(400, {"error": str(e)})
         if r == "/api/btn_example":
             if not os.path.exists(BTNS):
                 with open(BTNS, "w", encoding="utf-8") as f: json.dump(EXAMPLE_BTNS, f, ensure_ascii=False, indent=2)
@@ -570,7 +702,7 @@ class H(BaseHTTPRequestHandler):
 
 
 # =================== أداة سحب البيانات (Scraper) ===================
-def scraper_main(url, mode, what, pages, find):
+def scraper_main(url, mode, what, pages, find, task="-"):
     import gzip, zlib, time, csv, io
     from html.parser import HTMLParser
     from urllib.request import Request, urlopen
@@ -631,8 +763,8 @@ def scraper_main(url, mode, what, pages, find):
     print(f"🕸  بدء السحب: {url}\n   الوضع: {'الموقع كله' if mode == 'site' else 'صفحة واحدة'} | الحد: {limit} صفحة\n")
     while queue and len(results) < limit:
         u = urldefrag(queue.pop(0))[0]
-        if u in seen: continue
-        seen.add(u)
+        if u.rstrip("/") in seen: continue
+        seen.add(u.rstrip("/"))
         try:
             final, ctype, html = fetch(u)
         except HTTPError as e:
@@ -641,6 +773,8 @@ def scraper_main(url, mode, what, pages, find):
             print(f"✖ {u}  → {getattr(e, 'reason', e)}"); continue
         if "html" not in ctype:
             print(f"•  {u}  (ليس صفحة HTML: {ctype})"); continue
+        if final != u and final.rstrip("/") in seen and len(seen) > 1: continue
+        seen.add(final.rstrip("/"))
         p = P(final); p.feed(html)
         text = "\n".join(p.text)
         links = list(dict.fromkeys(l for l, _ in p.links if l.startswith("http")))
@@ -657,7 +791,7 @@ def scraper_main(url, mode, what, pages, find):
             print("   ⚠ نص قليل جداً: غالباً الموقع يبني محتواه بالجافاسكربت")
         if mode == "site":
             for l in links:
-                if host(l) == start_host and l not in seen and not re.search(r"\.(jpg|jpeg|png|gif|webp|svg|pdf|zip|mp4|mp3|css|js)(\?|$)", l, re.I):
+                if host(l) == start_host and l.rstrip("/") not in seen and not re.search(r"\.(jpg|jpeg|png|gif|webp|svg|pdf|zip|mp4|mp3|css|js)(\?|$)", l, re.I):
                     queue.append(l)
             time.sleep(0.5)
 
@@ -691,13 +825,16 @@ def scraper_main(url, mode, what, pages, find):
             n_tables += 1
             with open(os.path.join(SCRAPED, f"{name}-table{n_tables}.csv"), "w", encoding="utf-8-sig", newline="") as f: csv.writer(f).writerows(t)
     print(f"\n💾 حُفظت النتائج في {SCRAPED}:\n   {name}.json (كل البيانات)\n   {name}.txt (للقراءة)" + (f"\n   {n_tables} جدول بصيغة CSV" if n_tables else ""))
+    if task in AI_TASKS and task != "ask":
+        print("\n" + "-" * 40, flush=True)
+        return ai_main(os.path.join(SCRAPED, name + ".json"), task, "-")
     return 0
 
 PAGE = r"""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة تيرمكس</title>
 <style>
 :root{--bg:#0d1117;--c:#161b22;--l:#30363d;--t:#e6edf3;--m:#8b949e;--g:#2ea043;--r:#f85149;--y:#d29922}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:15px/1.5 system-ui,sans-serif;padding:0 12px 46vh}
+[hidden]{display:none!important}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:15px/1.5 system-ui,sans-serif;padding:0 12px 46vh}
 .top{display:flex;justify-content:space-between;align-items:center;padding:10px 0 6px}.top b{font-size:18px}
 .top a{color:var(--g);font-size:13px;text-decoration:none;border:1px solid var(--g);border-radius:8px;padding:4px 10px}
 #tabs{position:sticky;top:0;z-index:5;background:var(--bg);display:flex;gap:6px;overflow-x:auto;padding:6px 0 10px;scrollbar-width:none}
@@ -739,6 +876,11 @@ label.ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--m)}l
 #pkp,.path{direction:ltr;text-align:right;font:13px monospace;color:var(--g);word-break:break-all;margin:4px 0 8px}
 #pkl{flex:1;overflow:auto;border:1px solid var(--l);border-radius:10px;min-height:30vh}
 #pkl div{padding:12px;border-bottom:1px solid var(--l)}#pkl div:active{background:var(--c)}
+details.help{background:var(--c);border:1px solid var(--l);border-radius:10px;padding:8px 12px;margin:8px 0;font-size:13.5px}
+details.help summary{cursor:pointer;color:var(--g);font-weight:600}details.help ol,details.help ul{margin:6px 0;padding-inline-start:20px}
+details.help li{margin:3px 0}details.help code{background:#010409;border-radius:4px;padding:1px 5px;direction:ltr;display:inline-block}
+.ex span{display:inline-block;border:1px solid var(--g);color:var(--g);border-radius:14px;padding:3px 10px;margin:2px;font-size:12px;cursor:pointer;direction:ltr}
+.ai{border:1px solid #8957e5;border-radius:12px;padding:10px;margin-top:12px}.ai h4{color:#d2a8ff}
 .chips span{display:inline-block;border:1px solid var(--l);border-radius:14px;padding:3px 10px;margin:2px;font-size:12px}
 </style></head><body>
 <div class="top"><b>لوحة تيرمكس</b><a href="intent:#Intent;package=com.termux;end">الطرفية ↗</a></div>
@@ -749,6 +891,12 @@ label.ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--m)}l
 <div class="dots" id="dots"></div>
 
 <section class="pane" id="p-net">
+ <details class="help"><summary>❓ ما هذا القسم؟</summary>
+  <ul><li><b>الهدف:</b> عنوان جهاز أو موقع (مثل <code>192.168.1.1</code> للراوتر أو <code>google.com</code>). أزرار Ping و Nmap تستخدمه.</li>
+  <li><b>أجهزة الشبكة:</b> اكتب نطاقاً مثل <code>192.168.1.0/24</code> لترى كل الأجهزة المتصلة بالواي فاي.</li>
+  <li>افحص فقط شبكتك أو أجهزة تملك إذناً بفحصها.</li>
+  <li><b>فحص موقع:</b> DNS يخبرك أين يستضاف الموقع، و SSL يخبرك من أصدر شهادة الأمان ومتى تنتهي.</li></ul>
+ </details>
  <input id="tg" placeholder="الهدف: 192.168.1.1" oninput="localStorage.tg=this.value">
  <h4>أدوات الشبكة</h4><div class="grid" id="net"></div>
  <h4>فحص موقع</h4>
@@ -764,6 +912,10 @@ label.ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--m)}l
 </section>
 
 <section class="pane" id="p-dl">
+ <details class="help"><summary>❓ كيف أحمّل؟</summary>
+  <ol><li>ثبّت yt-dlp و ffmpeg من الأزرار تحتها (مرة واحدة).</li><li>الصق رابطاً (أو عدة روابط كل واحد في سطر).</li>
+  <li>اختر مكان الحفظ والجودة، ثم اضغط فيديو أو MP3.</li><li>إذا توقف التحميل فجأة: اضغط «تحديث yt-dlp».</li></ol>
+ </details>
  <h4>الأدوات</h4>
  <div class="tool"><span><b>yt-dlp</b> · يحمّل من يوتيوب وآلاف المواقع</span><b id="t-yt"></b></div>
  <div class="tool"><span><b>ffmpeg</b> · لدمج الجودة العالية وتحويل MP3 والقص</span><b id="t-ff"></b></div>
@@ -809,13 +961,57 @@ label.ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--m)}l
 
 <section class="pane" id="p-scrape">
  <h4>سحب البيانات (Scraper)</h4>
+ <details class="help"><summary>❓ كيف أستخدم أداة السحب؟ (اقرأني أول مرة)</summary>
+  <ol>
+   <li><b>الصق رابط الصفحة</b> في الخانة (أو اضغط أحد الأمثلة بالأسفل للتجربة).</li>
+   <li><b>اختر الوضع:</b> «صفحة واحدة» تسحب الرابط فقط. «الموقع كله» تفتح الروابط الداخلية صفحة بعد صفحة حتى تصل لعدد الصفحات الذي تكتبه (الافتراضي 30).</li>
+   <li><b>اختر ماذا تريد:</b> كل شيء، أو النص فقط، أو الروابط، أو الصور، أو الإيميلات والأرقام، أو الجداول.</li>
+   <li><b>كلمة البحث (اختياري):</b> تعرض لك فقط السطور التي فيها هذه الكلمة، مثل «سعر» أو «price».</li>
+   <li>اضغط <b>اسحب</b> وتابع النتيجة في الصندوق الأسود بالأسفل. يمكنك الإيقاف في أي وقت.</li>
+  </ol>
+  <b>أين تُحفظ النتائج؟</b> في مجلد <code>~/panel-scraped</code> داخل تيرمكس، كل عملية تنتج:
+  <ul><li><code>.json</code> كل البيانات مرتبة (للبرامج والذكاء الاصطناعي)</li><li><code>.txt</code> نسخة للقراءة</li><li><code>.csv</code> لكل جدول (تفتحه في Excel أو Google Sheets)</li></ul>
+  تقرؤها لاحقاً من «النتائج السابقة».<br><br>
+  <b>لماذا تفشل بعض المواقع؟</b>
+  <ul><li><b>خطأ 403 أو 429:</b> الموقع يرفض الطلبات الآلية أو طلبت منه كثيراً بسرعة. جرّب لاحقاً أو صفحات أقل.</li>
+  <li><b>«نص قليل جداً»:</b> الموقع يبني محتواه بالجافاسكربت (مثل تطبيقات الويب الحديثة)، والأداة تقرأ HTML فقط.</li>
+  <li>الصفحات التي تحتاج تسجيل دخول أو كابتشا لا تُسحب.</li></ul>
+ </details>
  <input id="su" placeholder="https://example.com">
+ <div class="ex">للتجربة: <span onclick="su.value=this.textContent">https://books.toscrape.com</span><span onclick="su.value=this.textContent">https://quotes.toscrape.com</span><span onclick="su.value=this.textContent">https://www.scrapethissite.com/pages/simple/</span></div>
  <div class="row"><select id="sm"><option value="page">صفحة واحدة</option><option value="site">الموقع كله (يتبع الروابط)</option></select>
  <select id="sw"><option value="all">كل شيء</option><option value="text">النص</option><option value="headings">العناوين</option><option value="links">الروابط</option><option value="images">الصور</option><option value="emails">الإيميلات والأرقام</option><option value="tables">الجداول</option></select></div>
  <div class="row"><input id="sp" type="number" min="1" placeholder="عدد الصفحات: 30"><input id="sf" placeholder="ابحث عن كلمة (اختياري)" style="direction:rtl"></div>
- <div class="row"><button class="btn" onclick="go('scrape',{url:su.value.trim(),mode:sm.value,what:sw.value,pages:sp.value,find:sf.value},load)">اسحب</button></div>
+ <div class="row"><select id="sa"><option value="-">بعد السحب: لا شيء</option><option value="summary">بعد السحب: 🤖 لخّص تلقائياً</option><option value="points">بعد السحب: 🤖 أهم النقاط</option><option value="data">بعد السحب: 🤖 بيانات منظمة</option></select></div>
+ <div class="row"><button class="btn" onclick="go('scrape',{url:su.value.trim(),mode:sm.value,what:sw.value,pages:sp.value,find:sf.value,ai:sa.value},load)">اسحب</button></div>
  <h4>النتائج السابقة</h4>
  <div class="row"><select id="rs"></select><button class="btn s" onclick="view('scraped',rs.value)">اقرأ النتيجة</button></div>
+
+ <div class="ai">
+  <h4>🤖 الذكاء الاصطناعي (Gemini): لخّص أو اسأل عن أي نتيجة</h4>
+  <details class="help"><summary>❓ كيف أفعّله؟ (مجاني، مرة واحدة)</summary>
+   <ol>
+    <li>افتح <a href="https://aistudio.google.com/apikey" target="_blank" style="color:var(--g)">aistudio.google.com/apikey</a> وسجّل بحساب جوجل.</li>
+    <li>اضغط <b>Create API key</b> وانسخ المفتاح.</li>
+    <li>الصقه في الخانة بالأسفل واضغط <b>احفظ</b>. يُحفظ على هاتفك فقط في ملف لا يقرؤه غيرك، ولا يظهر في الصفحة مرة أخرى.</li>
+   </ol>
+   <b>⚠ لا ترسل مفتاحك لأي أحد</b> ولا تلصقه في محادثة أو كود ترفعه على GitHub. إذا تسرب: احذفه من نفس الصفحة وأنشئ غيره.<br><br>
+   <b>الاستخدام:</b> اختر نتيجة سحب، ثم اضغط «ملخص» أو «أهم النقاط» أو «بيانات منظمة» (يحوّل المنتجات والأسعار والأسماء لجداول)، أو اكتب سؤالاً عن المحتوى. النتيجة تظهر بالأسفل وتُحفظ كملف <code>.md</code> مع النتائج.<br>
+   النصوص الطويلة جداً تُقسَّم لأجزاء تلقائياً ثم تُجمع. الحد المجاني من جوجل محدود يومياً؛ إذا ظهر خطأ 429 انتظر قليلاً.
+  </details>
+  <div class="tool"><span>المفتاح</span><b id="aik"></b></div>
+  <div class="row" id="aikrow"><input id="akey" type="password" autocomplete="off" placeholder="الصق مفتاح Gemini هنا"><button class="btn" onclick="saveKey()">احفظ</button></div>
+  <div class="row"><select id="amod" onchange="saveCfg({model:this.value})"></select></div>
+  <div class="note">flash = سريع (مناسب لأغلب الاستخدام)، lite = أسرع وأخف، pro = أذكى لكن أبطأ وحدوده المجانية أقل.</div>
+  <h4>اختر النتيجة ثم المهمة</h4>
+  <div class="row"><select id="ars"></select></div>
+  <div class="grid">
+   <button class="b" onclick="ai('summary')"><b>📝 ملخص</b><small>فقرات قصيرة بالعربي</small></button>
+   <button class="b" onclick="ai('points')"><b>📌 أهم النقاط</b><small>قائمة مرتبة بالأهمية</small></button>
+   <button class="b" onclick="ai('data')"><b>📊 بيانات منظمة</b><small>جداول: أسعار، أسماء، تواريخ</small></button>
+  </div>
+  <div class="row"><input id="aq" placeholder="اسأل عن المحتوى: ما أرخص كتاب؟" style="direction:rtl" onkeydown="event.key=='Enter'&&ai('ask')"><button class="btn" onclick="ai('ask')">اسأل</button></div>
+ </div>
 </section>
 
 <section class="pane" id="p-more">
@@ -841,7 +1037,7 @@ label.ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--m)}l
 <button class="btn s" onclick="stopJob()">إيقاف</button><button class="btn s" onclick="navigator.clipboard.writeText(o.textContent)">نسخ</button><button class="btn s" onclick="o.textContent=''">مسح</button></div><pre id="o"></pre></div>
 <script>
 const T="__T__";let job=null,M,PK=null,FD=null;
-const $=id=>document.getElementById(id),o=$('o'),st=$('st'),tg=$('tg'),sc=$('sc'),cm=$('cm'),su=$('su'),sm=$('sm'),sw=$('sw'),sp=$('sp'),sf=$('sf'),rs=$('rs'),pk=$('pk'),dm=$('dm'),dt=$('dt'),fq=$('fq');
+const $=id=>document.getElementById(id),o=$('o'),st=$('st'),tg=$('tg'),sc=$('sc'),cm=$('cm'),su=$('su'),sm=$('sm'),sw=$('sw'),sp=$('sp'),sf=$('sf'),rs=$('rs'),sa=$('sa'),pk=$('pk'),dm=$('dm'),dt=$('dt'),fq=$('fq');
 const api=(p,b)=>fetch(p,{method:"POST",headers:{"X-Token":T},body:JSON.stringify(b||{})});
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const say=(t,c)=>{const s=document.createElement('span');if(c)s.className=c;s.textContent=t;o.append(s);o.scrollTop=1e9};
@@ -869,6 +1065,10 @@ async function load(){M=await (await api("/api/meta")).json();
  $('bp').textContent=M.btns;
  sc.innerHTML=M.scripts.map(f=>`<option>${esc(f)}</option>`).join('')||'<option value="">لا توجد سكربتات</option>';
  rs.innerHTML=M.scraped.map(f=>`<option>${esc(f)}</option>`).join('')||'<option value="">لا توجد نتائج بعد</option>';
+ const src=M.scraped.filter(f=>/\.(json|txt)$/.test(f)&&!/-ai-/.test(f));
+ $('ars').innerHTML=src.map(f=>`<option>${esc(f)}</option>`).join('')||'<option value="">اسحب صفحة أولاً</option>';
+ $('aik').innerHTML=M.ai.key?(M.ai.env?'<span class="yes">✔ من متغير البيئة</span>':'<span class="yes">✔ محفوظ</span> <button class="btn s" onclick="delKey()">حذف</button>'):'<span class="no">غير محفوظ</span>';
+ $('aikrow').hidden=M.ai.key;$('amod').innerHTML=M.ai.models.map(m=>`<option ${m==M.ai.model?'selected':''}>${m}</option>`).join('');
  $('sd').textContent=M.dir;$('shbox').hidden=!M.shell;hist();
  toolRow('t-yt','yt-dlp',M.tools['yt-dlp']);toolRow('t-ff','ffmpeg',M.tools.ffmpeg);
  $('ntf').innerHTML=M.tools['termux-notification']?'<span class="yes">✔ الإشعارات تعمل</span>':'<span class="no">الإشعارات غير مفعلة: ثبّت تطبيق Termux:API ثم <a href="#" onclick="install(\'termux-api\');return false" style="color:var(--g)">termux-api</a></span>';
@@ -931,6 +1131,10 @@ async function go(id,p,after){
   if(m){say(buf.replace(/__EXIT__-?\d+\n?/,''));const c=+m[1];say(c==0?"✔ تم\n":c<0?"■ أُوقف\n":`✖ فشل (رمز ${c})\n`,c==0?"ok":"er");}
   else say(buf);}
  job=null;st.textContent="جاهز";if(after)after();}
+async function saveKey(){const k=$('akey').value.trim();if(!k)return;const r=await (await api("/api/aikey",{key:k})).json();
+ if(r.error)return say('\n⚠ '+r.error+'\n','er');$('akey').value='';st.textContent='✔ حُفظ المفتاح على هاتفك';load();}
+async function delKey(){if(!confirm('حذف مفتاح Gemini من الهاتف؟'))return;await api("/api/aikey",{key:""});load();}
+function ai(task){const f=$('ars').value;if(!f)return say('\n⚠ اسحب صفحة أولاً\n','er');go('ai',{file:f,task,q:$('aq').value.trim()},load);}
 async function stopJob(){if(job)await api("/api/stop",{job});}
 async function view(kind,f){if(!f)return;const r=await (await api("/api/view",{kind,file:f})).json();say(`\n----- ${f} -----\n${r.code??r.error}\n`);}
 tab(localStorage.tab);load();
@@ -942,7 +1146,9 @@ if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--share":
         sys.exit(share_main(sys.argv[2]))
     if len(sys.argv) >= 7 and sys.argv[1] == "--scrape":
-        sys.exit(scraper_main(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6]))
+        sys.exit(scraper_main(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6], sys.argv[7] if len(sys.argv) > 7 else "-"))
+    if len(sys.argv) >= 5 and sys.argv[1] == "--ai":
+        sys.exit(ai_main(sys.argv[2], sys.argv[3], "" if sys.argv[4] == "-" else sys.argv[4]))
     url = f"http://{HOST}:{PORT}/?t={TOKEN}"
     print(f"\n  لوحة تيرمكس تعمل ✅\n  افتح الرابط:\n\n  {url}\n")
     print("  الأمر الحر:", "مفعّل" if ALLOW_SHELL else "معطّل (--allow-shell لتفعيله)", "\n  للإيقاف: Ctrl+C\n")
