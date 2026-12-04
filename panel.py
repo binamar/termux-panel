@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-لوحة تيرمكس - النسخة المبسّطة (v0.2)
+لوحة تيرمكس (v0.3) - مع أداة سحب البيانات
 تشغيل:  python panel.py                 (أزرار محددة فقط)
         python panel.py --allow-shell   (يفعّل خانة الأمر الحر)
 بايثون فقط، بدون أي مكتبة إضافية.
@@ -15,7 +15,9 @@ TOKEN = secrets.token_urlsafe(18)
 ALLOW_SHELL = "--allow-shell" in sys.argv
 HOME = os.path.expanduser("~")
 SCRIPTS = os.path.join(HOME, "panel-scripts")
-os.makedirs(SCRIPTS, exist_ok=True)
+SCRAPED = os.path.join(HOME, "panel-scraped")
+for _d in (SCRIPTS, SCRAPED): os.makedirs(_d, exist_ok=True)
+DIRS = {"scripts": (SCRIPTS, (".py", ".sh")), "scraped": (SCRAPED, (".txt", ".json", ".csv"))}
 JOBS, LOCK = {}, threading.Lock()
 
 RE_TARGET = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-:/]{0,99}$")   # لا يبدأ بـ - ولا رموز shell
@@ -27,14 +29,29 @@ def target(p):
         raise ValueError("اكتب هدفاً صالحاً في الأعلى (مثل 192.168.1.1)")
     return v
 
-def scripts():
-    return sorted(f for f in os.listdir(SCRIPTS) if f.endswith((".py", ".sh")))
+def files(kind):
+    d, ext = DIRS[kind]
+    return sorted((f for f in os.listdir(d) if f.endswith(ext)), key=lambda f: -os.path.getmtime(os.path.join(d, f)))
 
-def script_path(p):
+def file_path(p, kind="scripts"):
     f = str(p.get("file", ""))
-    if f not in scripts():
-        raise ValueError("السكربت غير موجود")
-    return os.path.join(SCRIPTS, f)
+    if kind not in DIRS or f not in files(kind):
+        raise ValueError("الملف غير موجود")
+    return os.path.join(DIRS[kind][0], f)
+
+script_path = file_path
+RE_URL = re.compile(r"^https?://[^\s'\"<>]{1,1000}$")
+
+def scrape_cmd(p):
+    url = str(p.get("url", "")).strip()
+    if not url.startswith(("http://", "https://")): url = "https://" + url
+    if not RE_URL.match(url): raise ValueError("رابط غير صالح")
+    mode = p.get("mode", "page") if p.get("mode") in ("page", "site") else "page"
+    what = p.get("what", "all") if p.get("what") in ("all", "text", "links", "images", "emails", "tables", "headings") else "all"
+    try: pages = max(1, int(p.get("pages") or 30))
+    except ValueError: raise ValueError("عدد الصفحات يجب أن يكون رقماً")
+    find = str(p.get("find", ""))[:200]
+    return [sys.executable, "-u", os.path.abspath(__file__), "--scrape", url, mode, what, str(pages), find]
 
 sh = lambda c: ["bash", "-c", c]
 
@@ -56,6 +73,7 @@ ACTIONS = {
              lambda p: ["nmap", "-sT", "-sV", "--top-ports", "50", target(p)]),
  "install": ("hidden", "تثبيت", "", None,
              lambda p: ["pkg", "install", "-y", (lambda v: v if RE_PKG.match(v) else (_ for _ in ()).throw(ValueError("اسم حزمة غير صالح")))(str(p.get("pkg", "")))]),
+ "scrape":  ("hidden", "سحب", "", None, scrape_cmd),
  "script":  ("hidden", "سكربت", "", None,
              lambda p: (lambda f: ["python", "-u", f] if f.endswith(".py") else ["bash", f])(script_path(p))),
 }
@@ -93,13 +111,13 @@ class H(BaseHTTPRequestHandler):
         if r == "/api/meta":
             btns = [dict(id=k, sec=v[0], title=v[1], hint=v[2], tool=v[3], ok=(v[3] is None or shutil.which(v[3]) is not None))
                     for k, v in ACTIONS.items() if v[0] != "hidden"]
-            return self.send(200, dict(buttons=btns, scripts=scripts(), dir=SCRIPTS, shell=ALLOW_SHELL))
+            return self.send(200, dict(buttons=btns, scripts=files("scripts"), scraped=files("scraped")[:30], dir=SCRIPTS, sdir=SCRAPED, shell=ALLOW_SHELL))
         if r == "/api/preview":
             try: return self.send(200, {"cmd": shlex.join(ACTIONS[d["action"]][4](d.get("params", {})))})
             except Exception as e: return self.send(200, {"error": str(e)})
         if r == "/api/view":
             try:
-                with open(script_path(d), encoding="utf-8", errors="replace") as f: return self.send(200, {"code": f.read(100_000)})
+                with open(file_path(d, d.get("kind", "scripts")), encoding="utf-8", errors="replace") as f: return self.send(200, {"code": f.read(300_000)})
             except Exception as e: return self.send(400, {"error": str(e)})
         if r == "/api/stop":
             with LOCK: p = JOBS.get(d.get("job"))
@@ -135,6 +153,131 @@ class H(BaseHTTPRequestHandler):
         finally:
             with LOCK: JOBS.pop(job, None)
 
+
+# =================== أداة سحب البيانات (Scraper) ===================
+def scraper_main(url, mode, what, pages, find):
+    import gzip, zlib, time, csv, io
+    from html.parser import HTMLParser
+    from urllib.request import Request, urlopen
+    from urllib.parse import urljoin, urldefrag
+    from urllib.error import HTTPError, URLError
+    from datetime import datetime
+
+    UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
+    RE_MAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+    RE_PHONE = re.compile(r"(?<![\w])\+?\d[\d\s\-()]{7,}\d")
+
+    class P(HTMLParser):
+        def __init__(s, base):
+            super().__init__(convert_charrefs=True)
+            s.base, s.title, s.meta = base, "", {}
+            s.heads, s.links, s.imgs, s.text, s.tables = [], [], [], [], []
+            s.skip = 0; s.tag = None; s.ina = False; s.buf = []; s.cell = None; s.row = None; s.table = None
+        def handle_starttag(s, t, a):
+            a = dict(a)
+            if t in ("script", "style", "noscript", "svg"): s.skip += 1
+            elif t == "a" and a.get("href"): s.links.append([urljoin(s.base, a["href"]), ""]); s.ina = True
+            elif t == "img" and (a.get("src") or a.get("data-src")): s.imgs.append({"src": urljoin(s.base, a.get("src") or a.get("data-src")), "alt": a.get("alt", "")})
+            elif t == "meta" and a.get("content") and (a.get("name") or a.get("property")): s.meta[a.get("name") or a.get("property")] = a["content"]
+            elif t in ("h1", "h2", "h3", "title"): s.tag = t; s.buf = []
+            elif t == "table": s.table = []
+            elif t == "tr" and s.table is not None: s.row = []
+            elif t in ("td", "th") and s.row is not None: s.cell = []
+        def handle_endtag(s, t):
+            if t in ("script", "style", "noscript", "svg"): s.skip = max(0, s.skip - 1)
+            elif t in ("h1", "h2", "h3") and s.tag == t: s.heads.append(f"{t.upper()}: " + " ".join(s.buf).strip()); s.tag = None
+            elif t == "title" and s.tag == "title": s.title = " ".join(s.buf).strip(); s.tag = None
+            elif t == "a": s.ina = False
+            elif t in ("td", "th") and s.cell is not None: s.row.append(" ".join(s.cell).strip()); s.cell = None
+            elif t == "tr" and s.row is not None: (s.row and s.table.append(s.row)); s.row = None
+            elif t == "table" and s.table is not None: (s.table and s.tables.append(s.table)); s.table = None
+        def handle_data(s, d):
+            if s.skip: return
+            d2 = " ".join(d.split())
+            if not d2: return
+            if s.tag in ("h1", "h2", "h3", "title"): s.buf.append(d2)
+            if s.ina and s.links: s.links[-1][1] = (s.links[-1][1] + " " + d2).strip()
+            if s.cell is not None: s.cell.append(d2)
+            if s.tag != "title": s.text.append(d2)
+
+    def fetch(u):
+        r = urlopen(Request(u, headers={"User-Agent": UA, "Accept": "text/html,*/*", "Accept-Encoding": "gzip, deflate", "Accept-Language": "ar,en;q=0.8"}), timeout=20)
+        raw = r.read(15_000_000)
+        enc = r.headers.get("Content-Encoding", "")
+        if enc == "gzip": raw = gzip.decompress(raw)
+        elif enc == "deflate": raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+        cs = r.headers.get_content_charset() or (re.search(rb'charset=["\']?([\w-]+)', raw[:3000]) or [None, b"utf-8"])[1].decode()
+        return r.geturl(), r.headers.get_content_type(), raw.decode(cs, errors="replace")
+
+    host = lambda u: u.split("/")[2].lower() if "://" in u else ""
+    start_host = host(url)
+    queue, seen, results = [url], set(), []
+    limit = pages if mode == "site" else 1
+    print(f"🕸  بدء السحب: {url}\n   الوضع: {'الموقع كله' if mode == 'site' else 'صفحة واحدة'} | الحد: {limit} صفحة\n")
+    while queue and len(results) < limit:
+        u = urldefrag(queue.pop(0))[0]
+        if u in seen: continue
+        seen.add(u)
+        try:
+            final, ctype, html = fetch(u)
+        except HTTPError as e:
+            print(f"✖ {u}  → خطأ {e.code}" + ("  (الموقع يرفض الطلب، قد يكون محمياً)" if e.code in (401, 403, 429, 503) else "")); continue
+        except Exception as e:
+            print(f"✖ {u}  → {getattr(e, 'reason', e)}"); continue
+        if "html" not in ctype:
+            print(f"•  {u}  (ليس صفحة HTML: {ctype})"); continue
+        p = P(final); p.feed(html)
+        text = "\n".join(p.text)
+        links = list(dict.fromkeys(l for l, _ in p.links if l.startswith("http")))
+        page = {"url": final, "title": p.title, "description": p.meta.get("description") or p.meta.get("og:description", ""),
+                "headings": p.heads, "links": [{"url": l, "text": t} for l, t in p.links if l.startswith("http")],
+                "images": p.imgs, "emails": sorted(set(RE_MAIL.findall(text + " " + " ".join(links)))),
+                "phones": sorted(set(x.strip() for x in RE_PHONE.findall(text))), "tables": p.tables, "text": text}
+        if find:
+            page["matches"] = [line for line in p.text if find.lower() in line.lower()]
+        results.append(page)
+        print(f"✔ [{len(results)}] {final}\n   العنوان: {p.title or '-'} | روابط {len(links)} | صور {len(p.imgs)} | إيميلات {len(page['emails'])} | جداول {len(p.tables)}"
+              + (f" | تطابق «{find}»: {len(page['matches'])}" if find else ""))
+        if len(text) < 200 and "<script" in html:
+            print("   ⚠ نص قليل جداً: غالباً الموقع يبني محتواه بالجافاسكربت")
+        if mode == "site":
+            for l in links:
+                if host(l) == start_host and l not in seen and not re.search(r"\.(jpg|jpeg|png|gif|webp|svg|pdf|zip|mp4|mp3|css|js)(\?|$)", l, re.I):
+                    queue.append(l)
+            time.sleep(0.5)
+
+    if not results:
+        print("\nلم أستطع سحب أي صفحة."); return 1
+
+    # عرض ملخص حسب الاختيار
+    print("\n" + "=" * 40)
+    out = io.StringIO()
+    for pg in results:
+        out.write(f"\n### {pg['title'] or pg['url']}\n{pg['url']}\n")
+        if pg["description"] and what in ("all", "text"): out.write(f"الوصف: {pg['description']}\n")
+        if what in ("all", "headings"): out.write("\n[العناوين]\n" + "\n".join(pg["headings"][:200]) + "\n")
+        if what in ("all", "emails"): out.write("\n[إيميلات]\n" + ("\n".join(pg["emails"]) or "-") + "\n[أرقام]\n" + ("\n".join(pg["phones"][:100]) or "-") + "\n")
+        if what in ("all", "links"): out.write("\n[روابط]\n" + "\n".join(f"{l['text'][:60]} → {l['url']}" for l in pg["links"]) + "\n")
+        if what in ("all", "images"): out.write("\n[صور]\n" + "\n".join(i["src"] for i in pg["images"]) + "\n")
+        if what in ("all", "tables"):
+            for n, t in enumerate(pg["tables"], 1): out.write(f"\n[جدول {n}]\n" + "\n".join(" | ".join(r) for r in t) + "\n")
+        if what == "text": out.write("\n" + pg["text"] + "\n")
+        if find: out.write(f"\n[سطور فيها «{find}»]\n" + ("\n".join(pg["matches"]) or "لا يوجد") + "\n")
+    summary = out.getvalue()
+    print(summary[:20000] + ("\n… (البقية في الملف)" if len(summary) > 20000 else ""))
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = re.sub(r"[^\w.-]", "_", start_host)[:40] + "-" + stamp
+    with open(os.path.join(SCRAPED, name + ".json"), "w", encoding="utf-8") as f: json.dump(results, f, ensure_ascii=False, indent=2)
+    with open(os.path.join(SCRAPED, name + ".txt"), "w", encoding="utf-8") as f: f.write(summary + "\n\n=== النص الكامل ===\n" + "\n\n".join(f"### {p['url']}\n{p['text']}" for p in results))
+    n_tables = 0
+    for pg in results:
+        for t in pg["tables"]:
+            n_tables += 1
+            with open(os.path.join(SCRAPED, f"{name}-table{n_tables}.csv"), "w", encoding="utf-8-sig", newline="") as f: csv.writer(f).writerows(t)
+    print(f"\n💾 حُفظت النتائج في {SCRAPED}:\n   {name}.json (كل البيانات)\n   {name}.txt (للقراءة)" + (f"\n   {n_tables} جدول بصيغة CSV" if n_tables else ""))
+    return 0
+
 PAGE = r"""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة تيرمكس</title>
 <style>
@@ -163,14 +306,21 @@ input,select{width:100%;background:var(--c);color:var(--t);border:1px solid var(
 <h4>الشبكة</h4><div class="grid" id="net"></div>
 <h4>الجهاز</h4><div class="grid" id="device"></div>
 <h4>سكربتاتي <small id="sd"></small></h4>
-<div class="row"><select id="sc"></select><button class="btn s" onclick="view()">اقرأ</button><button class="btn" onclick="go('script',{file:sc.value})">شغّل</button></div>
+<div class="row"><select id="sc"></select><button class="btn s" onclick="view('scripts',sc.value)">اقرأ</button><button class="btn" onclick="go('script',{file:sc.value})">شغّل</button></div>
+<h4>سحب البيانات (Scraper)</h4>
+<input id="su" placeholder="https://example.com">
+<div class="row"><select id="sm"><option value="page">صفحة واحدة</option><option value="site">الموقع كله (يتبع الروابط)</option></select>
+<select id="sw"><option value="all">كل شيء</option><option value="text">النص</option><option value="headings">العناوين</option><option value="links">الروابط</option><option value="images">الصور</option><option value="emails">الإيميلات والأرقام</option><option value="tables">الجداول</option></select></div>
+<div class="row"><input id="sp" type="number" min="1" placeholder="عدد الصفحات: 30"><input id="sf" placeholder="ابحث عن كلمة (اختياري)" style="direction:rtl"></div>
+<div class="row"><button class="btn" onclick="go('scrape',{url:su.value.trim(),mode:sm.value,what:sw.value,pages:sp.value,find:sf.value},load)">اسحب</button></div>
+<div class="row"><select id="rs"></select><button class="btn s" onclick="view('scraped',rs.value)">اقرأ النتيجة</button></div>
 <div id="shbox" hidden><h4>أمر حر</h4><div class="row"><input id="cm" placeholder="ls -la" onkeydown="event.key=='Enter'&&go('shell',{cmd:cm.value})"><button class="btn" onclick="go('shell',{cmd:cm.value})">نفّذ</button></div></div>
 <h4>آخر الأوامر</h4><div id="hist"></div>
 <div id="out"><div class="bar"><span id="st">جاهز</span>
 <button class="btn s" onclick="stopJob()">إيقاف</button><button class="btn s" onclick="navigator.clipboard.writeText(o.textContent)">نسخ</button><button class="btn s" onclick="o.textContent=''">مسح</button></div><pre id="o"></pre></div>
 <script>
 const T="__T__";let job=null,M;
-const $=id=>document.getElementById(id),o=$('o'),st=$('st'),tg=$('tg'),sc=$('sc'),cm=$('cm');
+const $=id=>document.getElementById(id),o=$('o'),st=$('st'),tg=$('tg'),sc=$('sc'),cm=$('cm'),su=$('su'),sm=$('sm'),sw=$('sw'),sp=$('sp'),sf=$('sf'),rs=$('rs');
 const api=(p,b)=>fetch(p,{method:"POST",headers:{"X-Token":T},body:JSON.stringify(b||{})});
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const say=(t,c)=>{const s=document.createElement('span');if(c)s.className=c;s.textContent=t;o.append(s);o.scrollTop=1e9};
@@ -179,6 +329,7 @@ async function load(){M=await (await api("/api/meta")).json();
  for(const s of ["net","device"])$(s).innerHTML=M.buttons.filter(b=>b.sec==s).map(b=>
   `<button class="b ${b.ok?'':'off'}" onclick="${b.ok?`go('${b.id}')`:`install('${b.tool}')`}"><b>${esc(b.title)}</b><small>${esc(b.hint)}</small></button>`).join('');
  sc.innerHTML=M.scripts.map(f=>`<option>${esc(f)}</option>`).join('')||'<option value="">لا توجد سكربتات</option>';
+ rs.innerHTML=M.scraped.map(f=>`<option>${esc(f)}</option>`).join('')||'<option value="">لا توجد نتائج بعد</option>';
  $('sd').textContent=M.dir;$('shbox').hidden=!M.shell;hist();}
 function install(t){if(confirm(`الأداة ${t} غير مثبتة. تثبيتها الآن؟`))go('install',{pkg:t},load);}
 function hist(){const h=JSON.parse(localStorage.h||"[]");
@@ -198,11 +349,13 @@ async function go(id,p,after){
   else say(buf);}
  job=null;st.textContent="جاهز";if(after)after();}
 async function stopJob(){if(job)await api("/api/stop",{job});}
-async function view(){if(!sc.value)return;const r=await (await api("/api/view",{file:sc.value})).json();say(`\n----- ${sc.value} -----\n${r.code??r.error}\n`);}
+async function view(kind,f){if(!f)return;const r=await (await api("/api/view",{kind,file:f})).json();say(`\n----- ${f} -----\n${r.code??r.error}\n`);}
 load();
 </script></body></html>"""
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 7 and sys.argv[1] == "--scrape":
+        sys.exit(scraper_main(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6]))
     url = f"http://{HOST}:{PORT}/?t={TOKEN}"
     print(f"\n  لوحة تيرمكس تعمل ✅\n  افتح الرابط:\n\n  {url}\n")
     print("  الأمر الحر:", "مفعّل" if ALLOW_SHELL else "معطّل (--allow-shell لتفعيله)", "\n  للإيقاف: Ctrl+C\n")
