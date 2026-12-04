@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-لوحة تيرمكس (v0.3) - مع أداة سحب البيانات
+لوحة تيرمكس (v0.4) - أقسام + أداة التحميل + منتقي المجلدات
 تشغيل:  python panel.py                 (أزرار محددة فقط)
         python panel.py --allow-shell   (يفعّل خانة الأمر الحر)
 بايثون فقط، بدون أي مكتبة إضافية.
@@ -55,6 +55,71 @@ def scrape_cmd(p):
 
 sh = lambda c: ["bash", "-c", c]
 
+# =================== ذاكرة الهاتف (خارج مجلدات تيرمكس) ===================
+def shared_root():
+    for c in (os.path.join(HOME, "storage", "shared"), "/storage/emulated/0", "/sdcard"):
+        try:
+            if os.path.isdir(c) and os.access(c, os.R_OK) and os.listdir(c) is not None:
+                return os.path.realpath(c)
+        except OSError: pass
+    return None
+
+def safe_dir(path):
+    root = shared_root()
+    if not root: raise ValueError("لا يوجد وصول لذاكرة الهاتف. اضغط «السماح بالوصول للذاكرة» في قسم الجهاز.")
+    path = str(path or "")
+    rp = os.path.realpath(os.path.join(root, path) if not os.path.isabs(path) else path)
+    if not (rp == root or rp.startswith(root + os.sep)): raise ValueError("المسار خارج ذاكرة الهاتف")
+    if not os.path.isdir(rp): raise ValueError("المجلد غير موجود")
+    return rp
+
+def rel(p):
+    root = shared_root() or ""
+    r = os.path.relpath(p, root) if root else p
+    return "الذاكرة" if r == "." else "الذاكرة/" + r
+
+RE_DIRNAME = re.compile(r"^[^/\\\x00]{1,80}$")
+
+class Missing(ValueError):
+    def __init__(s, tool, msg): super().__init__(msg); s.tool = tool
+
+# =================== أداة التحميل yt-dlp ===================
+QUAL = {"best": None, "1080": 1080, "720": 720, "480": 480, "360": 360}
+def ytdlp_cmd(p):
+    url = str(p.get("url", "")).strip()
+    if url and not url.startswith(("http://", "https://")): url = "https://" + url
+    if not RE_URL.match(url): raise ValueError("ضع رابط الفيديو أولاً")
+    mode = p.get("mode")
+    ff = shutil.which("ffmpeg") is not None
+    base = ["yt-dlp", "--newline", "--yes-playlist" if p.get("pl") else "--no-playlist"]
+    if mode in ("info", "formats"):
+        extra = ["-F"] if mode == "formats" else ["--no-warnings",
+                 "--print", "العنوان: %(title)s", "--print", "القناة: %(uploader)s",
+                 "--print", "المدة: %(duration_string)s", "--print", "المشاهدات: %(view_count)s",
+                 "--print", "تاريخ النشر: %(upload_date)s", "--print", "الرابط: %(webpage_url)s"]
+        return base + extra + ["--", url]
+    dest = safe_dir(p.get("dest"))
+    out = ["-P", dest, "-o", "%(title).150B [%(id)s].%(ext)s"]
+    embed = ["--embed-metadata", "--embed-thumbnail"] if (p.get("embed") and ff) else []
+    if mode == "video":
+        h = QUAL.get(str(p.get("q", "best")), None)
+        if ff:
+            fmt = "bv*+ba/b" if h is None else f"bv*[height<={h}]+ba/b[height<={h}]"
+            extra = ["-f", fmt, "--merge-output-format", "mp4"] + embed
+        else:
+            fmt = "b" if h is None else f"b[height<={h}]/b"
+            extra = ["-f", fmt]
+    elif mode == "mp3":
+        if not ff: raise Missing("ffmpeg", "تحويل الصوت إلى MP3 يحتاج ffmpeg")
+        extra = ["-x", "--audio-format", "mp3", "--audio-quality", "0"] + embed
+    elif mode == "subs":
+        extra = ["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "ar,en"] + (["--convert-subs", "srt"] if ff else [])
+    elif mode == "thumb":
+        extra = ["--skip-download", "--write-thumbnail"] + (["--convert-thumbnails", "jpg"] if ff else [])
+    else:
+        raise ValueError("نوع تحميل غير معروف")
+    return base + out + extra + ["--", url]
+
 # كل زر: (القسم، العنوان، الشرح، الأداة المطلوبة، دالة بناء الأمر)
 ACTIONS = {
  "info":    ("device", "معلومات الجهاز", "النظام والمساحة والذاكرة", None,
@@ -63,6 +128,8 @@ ACTIONS = {
              lambda p: sh("ifconfig 2>/dev/null | grep 'inet ' | grep -v 127.0.0.1 || ip -brief addr 2>/dev/null || echo 'ثبّت net-tools'")),
  "update":  ("device", "تحديث الحزم", "pkg update + upgrade بموافقة تلقائية", None,
              lambda p: sh("pkg update -y && yes | pkg upgrade -y")),
+ "storage": ("device", "السماح بالوصول للذاكرة", "مرة واحدة: ليحفظ التحميل في مجلدات الهاتف", None,
+             lambda p: ["termux-setup-storage"]),
  "ping":    ("net", "Ping", "هل الهدف متصل؟ (4 حزم)", "ping",
              lambda p: ["ping", "-c", "4", target(p)]),
  "fast":    ("net", "فحص سريع", "أشهر 100 منفذ مفتوح", "nmap",
@@ -74,6 +141,8 @@ ACTIONS = {
  "install": ("hidden", "تثبيت", "", None,
              lambda p: ["pkg", "install", "-y", (lambda v: v if RE_PKG.match(v) else (_ for _ in ()).throw(ValueError("اسم حزمة غير صالح")))(str(p.get("pkg", "")))]),
  "scrape":  ("hidden", "سحب", "", None, scrape_cmd),
+ "yt":      ("hidden", "تحميل", "", None, ytdlp_cmd),
+ "ytinstall": ("hidden", "تثبيت yt-dlp", "", None, lambda p: [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"]),
  "script":  ("hidden", "سكربت", "", None,
              lambda p: (lambda f: ["python", "-u", f] if f.endswith(".py") else ["bash", f])(script_path(p))),
 }
@@ -111,7 +180,25 @@ class H(BaseHTTPRequestHandler):
         if r == "/api/meta":
             btns = [dict(id=k, sec=v[0], title=v[1], hint=v[2], tool=v[3], ok=(v[3] is None or shutil.which(v[3]) is not None))
                     for k, v in ACTIONS.items() if v[0] != "hidden"]
-            return self.send(200, dict(buttons=btns, scripts=files("scripts"), scraped=files("scraped")[:30], dir=SCRIPTS, sdir=SCRAPED, shell=ALLOW_SHELL))
+            root = shared_root(); dl = os.path.join(root, "Download") if root else None
+            return self.send(200, dict(buttons=btns, scripts=files("scripts"), scraped=files("scraped")[:30], dir=SCRIPTS, sdir=SCRAPED, shell=ALLOW_SHELL,
+                                       tools={t: shutil.which(t) is not None for t in ("yt-dlp", "ffmpeg")},
+                                       dl=(dl if dl and os.path.isdir(dl) else root), dlrel=(rel(dl if dl and os.path.isdir(dl) else root) if root else None)))
+        if r == "/api/dirs":
+            root = shared_root()
+            if not root: return self.send(200, {"noperm": True})
+            try: d0 = safe_dir(d.get("path"))
+            except ValueError: d0 = root
+            try: subs = sorted((n for n in os.listdir(d0) if not n.startswith(".") and os.path.isdir(os.path.join(d0, n))), key=str.lower)
+            except OSError as e: subs = []
+            return self.send(200, {"path": d0, "rel": rel(d0), "root": d0 == root, "dirs": subs[:500], "writable": os.access(d0, os.W_OK)})
+        if r == "/api/mkdir":
+            try:
+                parent = safe_dir(d.get("path")); name = str(d.get("name", "")).strip()
+                if not RE_DIRNAME.match(name) or name in (".", "..") or name.startswith("."): raise ValueError("اسم مجلد غير صالح")
+                os.makedirs(os.path.join(parent, name), exist_ok=True)
+                return self.send(200, {"path": os.path.join(parent, name)})
+            except (ValueError, OSError) as e: return self.send(400, {"error": str(e)})
         if r == "/api/preview":
             try: return self.send(200, {"cmd": shlex.join(ACTIONS[d["action"]][4](d.get("params", {})))})
             except Exception as e: return self.send(200, {"error": str(e)})
@@ -132,6 +219,7 @@ class H(BaseHTTPRequestHandler):
         a = ACTIONS.get(d.get("action"))
         if not a: return self.send(400, {"error": "زر غير معروف"})
         try: argv = a[4](d.get("params", {}))
+        except Missing as e: return self.send(400, {"error": str(e), "missing": e.tool})
         except Exception as e: return self.send(400, {"error": str(e)})
         try:
             p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -282,63 +370,166 @@ PAGE = r"""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة تيرمكس</title>
 <style>
 :root{--bg:#0d1117;--c:#161b22;--l:#30363d;--t:#e6edf3;--m:#8b949e;--g:#2ea043;--r:#f85149;--y:#d29922}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:15px/1.5 system-ui,sans-serif;padding:12px 12px 46vh}
-.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}.top b{font-size:18px}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:15px/1.5 system-ui,sans-serif;padding:0 12px 46vh}
+.top{display:flex;justify-content:space-between;align-items:center;padding:10px 0 6px}.top b{font-size:18px}
 .top a{color:var(--g);font-size:13px;text-decoration:none;border:1px solid var(--g);border-radius:8px;padding:4px 10px}
-h4{margin:16px 0 6px;color:var(--m);font-size:13px;font-weight:500}
+#tabs{position:sticky;top:0;z-index:5;background:var(--bg);display:flex;gap:6px;overflow-x:auto;padding:6px 0 10px;scrollbar-width:none}
+#tabs::-webkit-scrollbar{display:none}
+#tabs button{flex:0 0 auto;background:var(--c);color:var(--m);border:1px solid var(--l);border-radius:20px;padding:7px 14px;font-size:14px}
+#tabs button.on{background:var(--g);color:#fff;border-color:var(--g)}
+.dots{text-align:center;color:var(--m);font-size:11px;margin:-4px 0 6px}
+.pane{display:none;animation:f .18s}.pane.on{display:block}@keyframes f{from{opacity:.3}to{opacity:1}}
+h4{margin:14px 0 6px;color:var(--m);font-size:13px;font-weight:500}
 input,select{width:100%;background:var(--c);color:var(--t);border:1px solid var(--l);border-radius:10px;padding:10px;font:15px monospace;direction:ltr}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .b{background:var(--c);border:1px solid var(--l);border-radius:12px;padding:12px;text-align:right;color:var(--t);position:relative}
 .b b{display:block;font-size:15px}.b small{color:var(--m);font-size:12px}
 .b.off{opacity:.55}.b.off::after{content:"غير مثبتة";position:absolute;top:8px;left:8px;font-size:10px;color:var(--y)}
-.row{display:flex;gap:6px;margin-top:6px}.row>*{flex:1}
+.row{display:flex;gap:6px;margin-top:6px;align-items:center}.row>*{flex:1}
 .btn{background:var(--g);color:#fff;border:0;border-radius:10px;padding:10px;font-weight:600;flex:0 0 auto}
 .btn.s{background:transparent;border:1px solid var(--l);color:var(--t)}
+.tool{display:flex;align-items:center;gap:8px;background:var(--c);border:1px solid var(--l);border-radius:10px;padding:8px 10px;margin-top:6px;font-size:14px}
+.tool span{flex:1}.yes{color:var(--g)}.no{color:var(--y)}
+.dest{display:flex;align-items:center;gap:8px;background:var(--c);border:1px dashed var(--g);border-radius:10px;padding:10px;margin-top:6px}
+.dest span{flex:1;direction:ltr;text-align:right;font:13px monospace;word-break:break-all}
+label.ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--m)}label.ck input{width:auto}
 #hist span{display:inline-block;background:var(--c);border:1px solid var(--l);border-radius:16px;padding:3px 10px;margin:3px;font-size:12px}
-#out{position:fixed;bottom:0;left:0;right:0;height:42vh;background:#010409;border-top:1px solid var(--l);display:flex;flex-direction:column}
+#out{position:fixed;bottom:0;left:0;right:0;height:42vh;background:#010409;border-top:1px solid var(--l);display:flex;flex-direction:column;z-index:6}
 .bar{display:flex;gap:6px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--l)}.bar span{flex:1;font-size:13px;color:var(--m)}
 .bar .btn{padding:5px 10px;font-size:13px}
 #o{flex:1;margin:0;padding:10px;overflow:auto;direction:ltr;text-align:left;font:12px/1.45 monospace;white-space:pre-wrap;word-break:break-all}
 .ok{color:var(--g)}.er{color:var(--r)}
+#pk{position:fixed;inset:0;background:#000a;z-index:9;display:flex;align-items:flex-end}
+#pk[hidden]{display:none}
+.sheet{background:var(--bg);border-top:1px solid var(--l);border-radius:16px 16px 0 0;width:100%;max-height:85vh;display:flex;flex-direction:column;padding:12px}
+#pkp{direction:ltr;text-align:right;font:13px monospace;color:var(--g);word-break:break-all;margin:4px 0 8px}
+#pkl{flex:1;overflow:auto;border:1px solid var(--l);border-radius:10px;min-height:30vh}
+#pkl div{padding:12px;border-bottom:1px solid var(--l)}#pkl div:active{background:var(--c)}
+.chips span{display:inline-block;border:1px solid var(--l);border-radius:14px;padding:3px 10px;margin:2px;font-size:12px}
 </style></head><body>
 <div class="top"><b>لوحة تيرمكس</b><a href="intent:#Intent;package=com.termux;end">الطرفية ↗</a></div>
-<input id="tg" placeholder="الهدف: 192.168.1.1" oninput="localStorage.tg=this.value">
-<h4>الشبكة</h4><div class="grid" id="net"></div>
-<h4>الجهاز</h4><div class="grid" id="device"></div>
-<h4>سكربتاتي <small id="sd"></small></h4>
-<div class="row"><select id="sc"></select><button class="btn s" onclick="view('scripts',sc.value)">اقرأ</button><button class="btn" onclick="go('script',{file:sc.value})">شغّل</button></div>
-<h4>سحب البيانات (Scraper)</h4>
-<input id="su" placeholder="https://example.com">
-<div class="row"><select id="sm"><option value="page">صفحة واحدة</option><option value="site">الموقع كله (يتبع الروابط)</option></select>
-<select id="sw"><option value="all">كل شيء</option><option value="text">النص</option><option value="headings">العناوين</option><option value="links">الروابط</option><option value="images">الصور</option><option value="emails">الإيميلات والأرقام</option><option value="tables">الجداول</option></select></div>
-<div class="row"><input id="sp" type="number" min="1" placeholder="عدد الصفحات: 30"><input id="sf" placeholder="ابحث عن كلمة (اختياري)" style="direction:rtl"></div>
-<div class="row"><button class="btn" onclick="go('scrape',{url:su.value.trim(),mode:sm.value,what:sw.value,pages:sp.value,find:sf.value},load)">اسحب</button></div>
-<div class="row"><select id="rs"></select><button class="btn s" onclick="view('scraped',rs.value)">اقرأ النتيجة</button></div>
-<div id="shbox" hidden><h4>أمر حر</h4><div class="row"><input id="cm" placeholder="ls -la" onkeydown="event.key=='Enter'&&go('shell',{cmd:cm.value})"><button class="btn" onclick="go('shell',{cmd:cm.value})">نفّذ</button></div></div>
-<h4>آخر الأوامر</h4><div id="hist"></div>
+<nav id="tabs">
+ <button data-t="net">🌐 الشبكة</button><button data-t="device">📱 الجهاز</button><button data-t="dl">⬇ التحميل</button>
+ <button data-t="scrape">🕸 السحب</button><button data-t="more">📜 سكربتاتي</button>
+</nav>
+<div class="dots" id="dots"></div>
+
+<section class="pane" id="p-net">
+ <input id="tg" placeholder="الهدف: 192.168.1.1" oninput="localStorage.tg=this.value">
+ <h4>أدوات الشبكة</h4><div class="grid" id="net"></div>
+</section>
+
+<section class="pane" id="p-device">
+ <h4>الجهاز</h4><div class="grid" id="device"></div>
+</section>
+
+<section class="pane" id="p-dl">
+ <h4>الأدوات</h4>
+ <div class="tool"><span><b>yt-dlp</b> · يحمّل من يوتيوب وآلاف المواقع</span><b id="t-yt"></b></div>
+ <div class="tool"><span><b>ffmpeg</b> · لدمج الجودة العالية وتحويل MP3</span><b id="t-ff"></b></div>
+ <h4>رابط الفيديو</h4>
+ <input id="yu" placeholder="https://youtube.com/watch?v=...">
+ <h4>مكان الحفظ</h4>
+ <div class="dest"><span id="dd">لم يُحدَّد</span><button class="btn s" onclick="openPick()">📁 تغيير</button></div>
+ <div class="row"><select id="yq"><option value="best">أفضل جودة</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option><option value="360">360p</option></select></div>
+ <div class="row"><label class="ck"><input type="checkbox" id="ypl">قائمة تشغيل كاملة</label><label class="ck"><input type="checkbox" id="yem" checked>أضف الغلاف والمعلومات</label></div>
+ <h4>تحميل</h4>
+ <div class="grid">
+  <button class="b" onclick="yt('video')"><b>🎬 فيديو</b><small>بالجودة المختارة (MP4)</small></button>
+  <button class="b" onclick="yt('mp3')"><b>🎵 صوت MP3</b><small>أعلى جودة صوت</small></button>
+  <button class="b" onclick="yt('subs')"><b>💬 الترجمة</b><small>عربي وإنجليزي (SRT)</small></button>
+  <button class="b" onclick="yt('thumb')"><b>🖼 الصورة المصغرة</b><small>غلاف الفيديو (JPG)</small></button>
+ </div>
+ <h4>قبل التحميل</h4>
+ <div class="grid">
+  <button class="b" onclick="yt('info')"><b>ℹ معلومات</b><small>العنوان والمدة والقناة</small></button>
+  <button class="b" onclick="yt('formats')"><b>📋 الجودات المتاحة</b><small>كل الصيغ والأحجام</small></button>
+  <button class="b" onclick="go('ytinstall',{},load)"><b>🔄 تحديث yt-dlp</b><small>إذا توقف التحميل فجأة</small></button>
+ </div>
+</section>
+
+<section class="pane" id="p-scrape">
+ <h4>سحب البيانات (Scraper)</h4>
+ <input id="su" placeholder="https://example.com">
+ <div class="row"><select id="sm"><option value="page">صفحة واحدة</option><option value="site">الموقع كله (يتبع الروابط)</option></select>
+ <select id="sw"><option value="all">كل شيء</option><option value="text">النص</option><option value="headings">العناوين</option><option value="links">الروابط</option><option value="images">الصور</option><option value="emails">الإيميلات والأرقام</option><option value="tables">الجداول</option></select></div>
+ <div class="row"><input id="sp" type="number" min="1" placeholder="عدد الصفحات: 30"><input id="sf" placeholder="ابحث عن كلمة (اختياري)" style="direction:rtl"></div>
+ <div class="row"><button class="btn" onclick="go('scrape',{url:su.value.trim(),mode:sm.value,what:sw.value,pages:sp.value,find:sf.value},load)">اسحب</button></div>
+ <h4>النتائج السابقة</h4>
+ <div class="row"><select id="rs"></select><button class="btn s" onclick="view('scraped',rs.value)">اقرأ النتيجة</button></div>
+</section>
+
+<section class="pane" id="p-more">
+ <h4>سكربتاتي <small id="sd"></small></h4>
+ <div class="row"><select id="sc"></select><button class="btn s" onclick="view('scripts',sc.value)">اقرأ</button><button class="btn" onclick="go('script',{file:sc.value})">شغّل</button></div>
+ <div id="shbox" hidden><h4>أمر حر</h4><div class="row"><input id="cm" placeholder="ls -la" onkeydown="event.key=='Enter'&&go('shell',{cmd:cm.value})"><button class="btn" onclick="go('shell',{cmd:cm.value})">نفّذ</button></div></div>
+ <h4>آخر الأوامر</h4><div id="hist"></div>
+</section>
+
+<div id="pk" hidden onclick="if(event.target==this)this.hidden=true"><div class="sheet">
+ <div class="row"><b style="flex:1">اختر مجلد الحفظ</b><button class="btn s" onclick="pk.hidden=true">✕</button></div>
+ <div id="pkp"></div>
+ <div class="chips" id="pkc"></div>
+ <div id="pkl"></div>
+ <div class="row"><button class="btn s" id="pku" onclick="pickUp()">⬆ أعلى</button><button class="btn s" onclick="mk()">＋ مجلد جديد</button><button class="btn" onclick="choose()">✔ احفظ هنا</button></div>
+</div></div>
+
 <div id="out"><div class="bar"><span id="st">جاهز</span>
 <button class="btn s" onclick="stopJob()">إيقاف</button><button class="btn s" onclick="navigator.clipboard.writeText(o.textContent)">نسخ</button><button class="btn s" onclick="o.textContent=''">مسح</button></div><pre id="o"></pre></div>
 <script>
-const T="__T__";let job=null,M;
-const $=id=>document.getElementById(id),o=$('o'),st=$('st'),tg=$('tg'),sc=$('sc'),cm=$('cm'),su=$('su'),sm=$('sm'),sw=$('sw'),sp=$('sp'),sf=$('sf'),rs=$('rs');
+const T="__T__";let job=null,M,PK=null;
+const $=id=>document.getElementById(id),o=$('o'),st=$('st'),tg=$('tg'),sc=$('sc'),cm=$('cm'),su=$('su'),sm=$('sm'),sw=$('sw'),sp=$('sp'),sf=$('sf'),rs=$('rs'),pk=$('pk');
 const api=(p,b)=>fetch(p,{method:"POST",headers:{"X-Token":T},body:JSON.stringify(b||{})});
-const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const say=(t,c)=>{const s=document.createElement('span');if(c)s.className=c;s.textContent=t;o.append(s);o.scrollTop=1e9};
 tg.value=localStorage.tg||"";
+// ---------- الأقسام + السحب بالإصبع ----------
+const TABS=[...document.querySelectorAll('#tabs button')].map(b=>b.dataset.t);
+function tab(n){if(!TABS.includes(n))n=TABS[0];localStorage.tab=n;
+ document.querySelectorAll('#tabs button').forEach(b=>{const on=b.dataset.t==n;b.classList.toggle('on',on);if(on)b.scrollIntoView({inline:'center',block:'nearest'})});
+ document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('on',p.id=='p-'+n));
+ $('dots').textContent=TABS.map(t=>t==n?'●':'○').join(' ');}
+document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>tab(b.dataset.t));
+let sx=null,sy=0;
+document.addEventListener('touchstart',e=>{const t=e.target;if(t.closest('#out,#pk,#tabs,input,select'))return sx=null;sx=e.touches[0].clientX;sy=e.touches[0].clientY},{passive:true});
+document.addEventListener('touchend',e=>{if(sx==null)return;const dx=e.changedTouches[0].clientX-sx,dy=e.changedTouches[0].clientY-sy;sx=null;
+ if(Math.abs(dx)<70||Math.abs(dy)>Math.abs(dx)*0.6)return;const i=TABS.indexOf(localStorage.tab);tab(TABS[Math.max(0,Math.min(TABS.length-1,i+(dx>0?1:-1)))]);},{passive:true});
+tab(localStorage.tab);
+// ---------- تحميل البيانات ----------
 async function load(){M=await (await api("/api/meta")).json();
  for(const s of ["net","device"])$(s).innerHTML=M.buttons.filter(b=>b.sec==s).map(b=>
   `<button class="b ${b.ok?'':'off'}" onclick="${b.ok?`go('${b.id}')`:`install('${b.tool}')`}"><b>${esc(b.title)}</b><small>${esc(b.hint)}</small></button>`).join('');
  sc.innerHTML=M.scripts.map(f=>`<option>${esc(f)}</option>`).join('')||'<option value="">لا توجد سكربتات</option>';
  rs.innerHTML=M.scraped.map(f=>`<option>${esc(f)}</option>`).join('')||'<option value="">لا توجد نتائج بعد</option>';
- $('sd').textContent=M.dir;$('shbox').hidden=!M.shell;hist();}
-function install(t){if(confirm(`الأداة ${t} غير مثبتة. تثبيتها الآن؟`))go('install',{pkg:t},load);}
+ $('sd').textContent=M.dir;$('shbox').hidden=!M.shell;hist();
+ toolRow('t-yt','yt-dlp',M.tools['yt-dlp']);toolRow('t-ff','ffmpeg',M.tools.ffmpeg);
+ if(!localStorage.dest&&M.dl){localStorage.dest=M.dl;localStorage.destRel=M.dlrel;}showDest();}
+function toolRow(id,t,ok){$(id).innerHTML=ok?'<span class="yes">✔ مثبتة</span>':`<button class="btn" onclick="install('${t}')">ثبّت</button>`;}
+function showDest(){$('dd').textContent=localStorage.destRel||'اضغط «تغيير» لاختيار مجلد';}
+function install(t){if(!confirm(`الأداة ${t} غير مثبتة. تثبيتها الآن؟`))return;t=='yt-dlp'?go('ytinstall',{},load):go('install',{pkg:t},load);}
 function hist(){const h=JSON.parse(localStorage.h||"[]");
  $('hist').innerHTML=h.map(c=>`<span onclick="navigator.clipboard.writeText(this.textContent);st.textContent='نُسخ الأمر'">${esc(c)}</span>`).join('')||'<small style="color:var(--m)">لا شيء بعد. اضغط على أمر لنسخه.</small>';}
+function yt(mode){go('yt',{url:$('yu').value.trim(),mode,q:$('yq').value,pl:$('ypl').checked,embed:$('yem').checked,dest:localStorage.dest||''},load);}
+// ---------- منتقي المجلدات ----------
+async function openPick(){pk.hidden=false;await pick(localStorage.dest||'');}
+async function pick(path){const r=await (await api("/api/dirs",{path})).json();
+ if(r.noperm){PK=null;$('pkp').textContent='';$('pkc').innerHTML='';
+  $('pkl').innerHTML=`<div>لا يوجد وصول لذاكرة الهاتف بعد.<br><br><button class="btn" onclick="pk.hidden=true;go('storage',{},load)">السماح بالوصول للذاكرة</button><br><small style="color:var(--m)">وافق على طلب أندرويد ثم افتح المنتقي مجدداً.</small></div>`;return;}
+ PK=r;$('pkp').textContent=r.rel+(r.writable?'':'  (للقراءة فقط)');$('pku').disabled=r.root;
+ const q=['Download','Movies','Music','DCIM','Documents','Pictures'];
+ $('pkc').innerHTML=r.root?r.dirs.filter(d=>q.includes(d)).map(d=>`<span data-d="${esc(d)}">${esc(d)}</span>`).join(''):'';
+ $('pkl').innerHTML=r.dirs.map(d=>`<div data-d="${esc(d)}">📁 ${esc(d)}</div>`).join('')||'<div style="color:var(--m)">لا توجد مجلدات فرعية هنا</div>';
+ document.querySelectorAll('#pkl [data-d],#pkc [data-d]').forEach(el=>el.onclick=()=>pick(r.path+'/'+el.dataset.d));}
+function pickUp(){if(PK&&!PK.root)pick(PK.path.replace(/\/[^\/]+$/,''));}
+async function mk(){if(!PK)return;const n=prompt('اسم المجلد الجديد:');if(!n)return;
+ const r=await (await api("/api/mkdir",{path:PK.path,name:n})).json();if(r.error)return alert(r.error);pick(r.path);}
+function choose(){if(!PK)return;if(!PK.writable)return alert('لا يمكن الحفظ في هذا المجلد');localStorage.dest=PK.path;localStorage.destRel=PK.rel;showDest();pk.hidden=true;st.textContent='سيُحفظ في: '+PK.rel;}
+// ---------- التشغيل ----------
 async function go(id,p,after){
  if(job){st.textContent="يوجد أمر يعمل، أوقفه أولاً";return;}
  p=p||{target:tg.value.trim()};
  const r=await api("/api/run",{action:id,params:p});
- if(!r.ok){const e=await r.json();say("\n⚠ "+e.error+"\n","er");if(e.missing)install(e.missing=="nmap"?"nmap":e.missing);return;}
+ if(!r.ok){const e=await r.json();say("\n⚠ "+e.error+"\n","er");if(e.missing)install(e.missing);return;}
  job=r.headers.get("X-Job");st.textContent="يعمل…";say("\n");
  const rd=r.body.getReader(),dec=new TextDecoder();let buf="",first=true;
  while(true){const {done,value}=await rd.read();if(done)break;
