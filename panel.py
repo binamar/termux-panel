@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-لوحة تيرمكس (v0.4) - أقسام + أداة التحميل + منتقي المجلدات
+لوحة تيرمكس (v0.5) - أقسام، تحميل، ملفات، فحص مواقع، أزرار خاصة
 تشغيل:  python panel.py                 (أزرار محددة فقط)
         python panel.py --allow-shell   (يفعّل خانة الأمر الحر)
 بايثون فقط، بدون أي مكتبة إضافية.
@@ -85,10 +85,22 @@ class Missing(ValueError):
 
 # =================== أداة التحميل yt-dlp ===================
 QUAL = {"best": None, "1080": 1080, "720": 720, "480": 480, "360": 360}
+RE_TIME = re.compile(r"^\d{1,2}(:\d{1,2}){0,2}$")
+
+def parse_urls(raw):
+    urls = []
+    for u in re.split(r"\s+", str(raw or "").strip()):
+        if not u: continue
+        if not u.startswith(("http://", "https://")): u = "https://" + u
+        if not RE_URL.match(u): raise ValueError(f"رابط غير صالح: {u[:60]}")
+        urls.append(u)
+    urls = list(dict.fromkeys(urls))
+    if not urls: raise ValueError("ضع رابط الفيديو أولاً")
+    if len(urls) > 50: raise ValueError("الحد الأقصى 50 رابطاً في الطابور")
+    return urls
+
 def ytdlp_cmd(p):
-    url = str(p.get("url", "")).strip()
-    if url and not url.startswith(("http://", "https://")): url = "https://" + url
-    if not RE_URL.match(url): raise ValueError("ضع رابط الفيديو أولاً")
+    urls = parse_urls(p.get("urls") or p.get("url"))
     mode = p.get("mode")
     ff = shutil.which("ffmpeg") is not None
     base = ["yt-dlp", "--newline", "--yes-playlist" if p.get("pl") else "--no-playlist"]
@@ -97,18 +109,22 @@ def ytdlp_cmd(p):
                  "--print", "العنوان: %(title)s", "--print", "القناة: %(uploader)s",
                  "--print", "المدة: %(duration_string)s", "--print", "المشاهدات: %(view_count)s",
                  "--print", "تاريخ النشر: %(upload_date)s", "--print", "الرابط: %(webpage_url)s"]
-        return base + extra + ["--", url]
-    dest = safe_dir(p.get("dest"))
+        return base + extra + ["--"] + urls
+    dest = safe_dir(p.get("dest") or default_dl())
     out = ["-P", dest, "-o", "%(title).150B [%(id)s].%(ext)s"]
     embed = ["--embed-metadata", "--embed-thumbnail"] if (p.get("embed") and ff) else []
-    if mode == "video":
-        h = QUAL.get(str(p.get("q", "best")), None)
+    h = QUAL.get(str(p.get("q", "best")), None)
+    def vfmt():
         if ff:
-            fmt = "bv*+ba/b" if h is None else f"bv*[height<={h}]+ba/b[height<={h}]"
-            extra = ["-f", fmt, "--merge-output-format", "mp4"] + embed
-        else:
-            fmt = "b" if h is None else f"b[height<={h}]/b"
-            extra = ["-f", fmt]
+            return ["-f", "bv*+ba/b" if h is None else f"bv*[height<={h}]+ba/b[height<={h}]", "--merge-output-format", "mp4"]
+        return ["-f", "b" if h is None else f"b[height<={h}]/b"]
+    if mode == "video":
+        extra = vfmt() + (embed if ff else [])
+    elif mode == "clip":
+        if not ff: raise Missing("ffmpeg", "قص المقاطع يحتاج ffmpeg")
+        s, e = str(p.get("start", "")).strip(), str(p.get("end", "")).strip()
+        if not (RE_TIME.match(s) and RE_TIME.match(e)): raise ValueError("اكتب البداية والنهاية مثل 1:30 و 2:45")
+        extra = vfmt() + ["--download-sections", f"*{s}-{e}"]
     elif mode == "mp3":
         if not ff: raise Missing("ffmpeg", "تحويل الصوت إلى MP3 يحتاج ffmpeg")
         extra = ["-x", "--audio-format", "mp3", "--audio-quality", "0"] + embed
@@ -118,7 +134,267 @@ def ytdlp_cmd(p):
         extra = ["--skip-download", "--write-thumbnail"] + (["--convert-thumbnails", "jpg"] if ff else [])
     else:
         raise ValueError("نوع تحميل غير معروف")
-    return base + out + extra + ["--", url]
+    return base + out + extra + ["--"] + urls
+
+def default_dl():
+    root = shared_root()
+    if not root: return ""
+    c = cfg_load().get("dest")
+    if c:
+        try: return safe_dir(c)
+        except ValueError: pass
+    d = os.path.join(root, "Download")
+    return d if os.path.isdir(d) else root
+
+# =================== إعدادات + إشعارات + منع السكون ===================
+CFG = os.path.join(HOME, ".config", "termux-panel.json")
+BTNS = os.path.join(HOME, "panel-buttons.json")
+SELF = [sys.executable, "-u", os.path.abspath(__file__)]
+LONG = {"yt", "scrape", "fast", "hosts", "services", "update", "install", "ytinstall", "speed", "largest", "findf", "zip", "unzip"}
+PKG = {"dig": "dnsutils"}
+
+def cfg_load():
+    try:
+        with open(CFG, encoding="utf-8") as f: return json.load(f)
+    except Exception: return {}
+
+def cfg_save(upd):
+    c = cfg_load(); c.update(upd)
+    os.makedirs(os.path.dirname(CFG), exist_ok=True)
+    with open(CFG, "w", encoding="utf-8") as f: json.dump(c, f, ensure_ascii=False, indent=1)
+
+def notify(title, text):
+    if shutil.which("termux-notification"):
+        try: subprocess.Popen(["termux-notification", "--title", title, "--content", text, "--id", "termux-panel"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception: pass
+
+WAKE = [0]
+def wake(on):
+    with LOCK:
+        WAKE[0] += 1 if on else -1
+        edge = (WAKE[0] == 1) if on else (WAKE[0] == 0)
+    cmd = "termux-wake-lock" if on else "termux-wake-unlock"
+    if edge and shutil.which(cmd):
+        try: subprocess.Popen([cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception: pass
+
+def safe_file(path):
+    root = shared_root()
+    if not root: raise ValueError("لا يوجد وصول لذاكرة الهاتف")
+    rp = os.path.realpath(str(path or ""))
+    if not rp.startswith(root + os.sep) or not os.path.isfile(rp): raise ValueError("الملف غير موجود أو خارج ذاكرة الهاتف")
+    return rp
+
+RE_DOMAIN = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+def domain(p):
+    v = re.sub(r"^[a-z]+://", "", str(p.get("domain", "")).strip().lower()).split("/")[0].split(":")[0]
+    if not RE_DOMAIN.match(v): raise ValueError("اكتب اسم موقع صالحاً مثل example.com")
+    return v
+
+DNS_TYPES = ("A", "AAAA", "MX", "TXT", "NS", "CNAME")
+def dns_cmd(p):
+    t = str(p.get("type", "A")).upper()
+    if t not in DNS_TYPES: raise ValueError("نوع سجل غير معروف")
+    return ["dig", "+noall", "+answer", "+time=3", "+tries=2", domain(p), t]
+
+ARCH = (".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")
+
+# =================== أزراري الخاصة ===================
+EXAMPLE_BTNS = [
+  {"title": "Ping جوجل", "hint": "مثال: أمر كقائمة كلمات", "cmd": ["ping", "-c", "3", "google.com"]},
+  {"title": "Ping الهدف", "hint": "يستخدم خانة الهدف في قسم الشبكة", "cmd": ["ping", "-c", "3", "{target}"]},
+  {"title": "مساحة الذاكرة", "hint": "مثال: أمر نصي كما تكتبه في تيرمكس", "cmd": "df -h ~/storage/shared 2>/dev/null || df -h ~"},
+  {"title": "تنظيف الكاش", "hint": "مثال: زر يطلب تأكيداً", "cmd": "pkg clean && apt autoremove -y", "confirm": True}
+]
+def custom_buttons():
+    try:
+        with open(BTNS, encoding="utf-8") as f: data = json.load(f)
+    except FileNotFoundError: return [], None
+    except Exception as e: return [], f"خطأ في ملف الأزرار: {e}"
+    out = [b for b in data if isinstance(b, dict) and b.get("title") and isinstance(b.get("cmd"), (str, list))] if isinstance(data, list) else []
+    return out, (None if isinstance(data, list) else "الملف يجب أن يكون قائمة [ ... ]")
+
+def custom_cmd(i, p):
+    btns, _ = custom_buttons()
+    if not (0 <= i < len(btns)): raise ValueError("الزر غير موجود، أعد تحميل اللوحة")
+    cmd = btns[i]["cmd"]
+    if isinstance(cmd, str):
+        if "{target}" in cmd: cmd = cmd.replace("{target}", shlex.quote(target(p)))
+        return sh(cmd)
+    return [str(x).replace("{target}", target(p)) if "{target}" in str(x) else str(x) for x in cmd]
+
+def file_entries(d0):
+    dirs, fl = [], []
+    try:
+        with os.scandir(d0) as it:
+            for e in it:
+                if e.name.startswith("."): continue
+                try:
+                    if e.is_dir(): dirs.append(e.name)
+                    elif e.is_file():
+                        s = e.stat(); fl.append({"n": e.name, "s": s.st_size, "m": int(s.st_mtime), "a": e.name.lower().endswith(ARCH)})
+                except OSError: pass
+    except OSError: pass
+    return sorted(dirs, key=str.lower)[:500], sorted(fl, key=lambda x: -x["m"])[:300]
+
+def human(n):
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024: return f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+# =================== أدوات بايثون مدمجة (تعمل كعملية منفصلة لعرض التقدم) ===================
+def tools_main(name, args):
+    import time, socket, ssl, http.client, heapq, zipfile, tarfile
+    from urllib.request import Request, urlopen
+    UA = {"User-Agent": "Mozilla/5.0 termux-panel"}
+    if name == "pubip":
+        for u in ("https://ipinfo.io/json", "https://ipapi.co/json/"):
+            try:
+                d = json.load(urlopen(Request(u, headers=UA), timeout=10))
+                rows = [("IP العام", d.get("ip")), ("المدينة", d.get("city")), ("المنطقة", d.get("region")),
+                        ("الدولة", d.get("country") or d.get("country_name")), ("المزوّد", d.get("org")), ("المنطقة الزمنية", d.get("timezone"))]
+                for k, v in rows: print(f"{k:<16} {v or '-'}")
+                print(f"\n(المصدر: {u.split('/')[2]})  هذا عنوانك كما يراه الإنترنت، وليس عنوانك داخل الواي فاي.")
+                return 0
+            except Exception as e: print(f"✖ {u.split('/')[2]}: {e}")
+        return 1
+    if name == "speed":
+        H = "speed.cloudflare.com"
+        print("قياس السرعة عبر Cloudflare (يستهلك حوالي 35 ميجابايت)\n")
+        c = http.client.HTTPSConnection(H, timeout=20)
+        lat = []
+        for _ in range(6):
+            t = time.perf_counter(); c.request("GET", "/__down?bytes=0", headers=UA); c.getresponse().read(); lat.append((time.perf_counter() - t) * 1000)
+        lat = sorted(lat[1:])
+        print(f"زمن الاستجابة (Ping): {lat[len(lat)//2]:.0f} ms   (أفضل {lat[0]:.0f} ms)\n")
+        c.request("GET", "/__down?bytes=25000000", headers=UA); r = c.getresponse()
+        got, t0, last = 0, time.perf_counter(), time.perf_counter()
+        while (b := r.read(65536)):
+            got += len(b); now = time.perf_counter()
+            if now - last >= 1: print(f"  تحميل… {got/1e6:5.1f} MB  {got*8/(now-t0)/1e6:6.1f} Mbps"); last = now
+            if now - t0 > 15: break
+        down = got * 8 / (time.perf_counter() - t0) / 1e6
+        c.close(); c = http.client.HTTPSConnection(H, timeout=30)
+        body = os.urandom(8_000_000)
+        t0 = time.perf_counter(); c.request("POST", "/__up", body=body, headers=dict(UA, **{"Content-Type": "application/octet-stream"})); c.getresponse().read()
+        up = len(body) * 8 / (time.perf_counter() - t0) / 1e6
+        print(f"\n⬇ التحميل: {down:.1f} Mbps\n⬆ الرفع:   {up:.1f} Mbps")
+        print("\nللمقارنة: 5 Mbps تكفي فيديو HD، و25 Mbps تكفي 4K.")
+        return 0
+    if name == "ssl":
+        d = args[0]
+        ctx = ssl.create_default_context()
+        try:
+            with socket.create_connection((d, 443), timeout=8) as s, ctx.wrap_socket(s, server_hostname=d) as t:
+                cert, ver, ciph = t.getpeercert(), t.version(), t.cipher()[0]
+        except ssl.SSLCertVerificationError as e:
+            print(f"⚠ الشهادة غير موثوقة: {e.verify_message}"); return 1
+        except Exception as e:
+            print(f"✖ تعذّر الاتصال بـ {d}:443 → {e}"); return 1
+        g = lambda k: ", ".join(v for t in cert.get(k, ()) for kk, v in t if kk in ("commonName", "organizationName"))
+        left = int((ssl.cert_time_to_seconds(cert["notAfter"]) - time.time()) // 86400)
+        print(f"الموقع:        {d}\nصادرة لـ:      {g('subject')}\nالجهة المُصدرة: {g('issuer')}")
+        print(f"تبدأ:          {cert['notBefore']}\nتنتهي:         {cert['notAfter']}")
+        print(f"متبقٍ:          {left} يوماً " + ("✔" if left > 14 else "⚠ قريبة من الانتهاء"))
+        print(f"البروتوكول:    {ver} | {ciph}")
+        sans = [v for k, v in cert.get("subjectAltName", ()) if k == "DNS"]
+        print(f"تغطي أيضاً:    {', '.join(sans[:12])}" + (f" (+{len(sans)-12})" if len(sans) > 12 else ""))
+        return 0
+    if name in ("largest", "findf"):
+        top, n, total, hits, q = [], 0, 0, 0, (args[1].lower() if name == "findf" else "")
+        base = args[0]
+        print(("أبحث عن «%s» في " % args[1] if q else "أفحص ") + base + "\n")
+        for dp, dn, fn in os.walk(base):
+            dn[:] = [x for x in dn if not x.startswith(".")]
+            for f in fn:
+                p = os.path.join(dp, f); n += 1
+                if q:
+                    if q in f.lower():
+                        hits += 1
+                        if hits <= 300: print("  " + os.path.relpath(p, base))
+                    continue
+                try: s = os.path.getsize(p)
+                except OSError: continue
+                total += s
+                if len(top) < 20: heapq.heappush(top, (s, p))
+                elif s > top[0][0]: heapq.heapreplace(top, (s, p))
+                if n % 5000 == 0: print(f"  … {n} ملف")
+        if q: print(f"\nوُجد {hits} ملفاً من أصل {n}" + (" (عُرض أول 300)" if hits > 300 else "")); return 0
+        print(f"عدد الملفات: {n} | الحجم الكلي: {human(total)}\n\nأكبر 20 ملفاً:")
+        for s, p in sorted(top, reverse=True): print(f"  {human(s):>10}  {os.path.relpath(p, base)}")
+        return 0
+    if name == "zip":
+        src = args[0].rstrip("/"); out = src + ".zip"; i = 1
+        while os.path.exists(out): out = f"{src}-{i}.zip"; i += 1
+        n = 0
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            for dp, dn, fn in os.walk(src):
+                for f in fn:
+                    p = os.path.join(dp, f); z.write(p, os.path.relpath(p, os.path.dirname(src))); n += 1
+                    if n <= 50 or n % 200 == 0: print(f"  + {os.path.relpath(p, src)}")
+        print(f"\n✔ ضُغط {n} ملفاً في:\n  {out}  ({human(os.path.getsize(out))})"); return 0
+    if name == "unzip":
+        f = args[0]; low = f.lower()
+        stem = f[:-len(next(e for e in sorted(ARCH, key=len, reverse=True) if low.endswith(e)))]
+        out = stem; i = 1
+        while os.path.exists(out): out = f"{stem}-{i}"; i += 1
+        os.makedirs(out); real = os.path.realpath(out)
+        if low.endswith(".zip"):
+            with zipfile.ZipFile(f) as z:
+                names = z.namelist()
+                for m in names:
+                    if not os.path.realpath(os.path.join(out, m)).startswith(real + os.sep): print(f"تخطّيت مساراً خطيراً: {m}"); return 1
+                z.extractall(out)
+        else:
+            with tarfile.open(f) as t:
+                names = t.getnames()
+                try: t.extractall(out, filter="data")
+                except TypeError: print("نسخة بايثون قديمة، حدّثها"); return 1
+        for m in names[:50]: print("  " + m)
+        print(f"\n✔ فُك {len(names)} عنصراً إلى:\n  {out}"); return 0
+    if name == "share_setup":
+        b = os.path.join(HOME, "bin"); os.makedirs(b, exist_ok=True)
+        fpath = os.path.join(b, "termux-url-opener")
+        if os.path.exists(fpath) and "termux-panel" not in open(fpath, encoding="utf-8", errors="replace").read():
+            os.replace(fpath, fpath + ".bak"); print(f"نسخة احتياطية من الملف القديم: {fpath}.bak")
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write(f'#!{shutil.which("bash") or "/data/data/com.termux/files/usr/bin/bash"}\n# termux-panel\nexec "{sys.executable}" "{os.path.abspath(__file__)}" --share "$1"\n')
+        os.chmod(fpath, 0o755)
+        c = cfg_load()
+        print(f"✔ تم تفعيل المشاركة.\n\nالآن من تطبيق يوتيوب: مشاركة ← Termux\nفيبدأ التحميل وحده ({'صوت MP3' if c.get('share_mode') == 'mp3' else 'فيديو'}) إلى:\n  {rel(default_dl()) if shared_root() else 'مجلد التنزيل'}")
+        return 0
+    print("أداة غير معروفة"); return 1
+
+def share_main(url):
+    c = cfg_load()
+    try:
+        argv = ytdlp_cmd({"urls": url, "mode": "mp3" if c.get("share_mode") == "mp3" else "video",
+                          "q": c.get("q", "best"), "embed": c.get("embed", True), "dest": default_dl()})
+    except Exception as e:
+        print(f"✖ {e}"); rc = 1
+    else:
+        print(f"⬇ لوحة تيرمكس: أحمّل إلى {rel(argv[argv.index('-P') + 1])}\n", flush=True)
+        rc = subprocess.call(argv)
+        notify("لوحة تيرمكس", "✔ انتهى التحميل" if rc == 0 else "✖ فشل التحميل")
+    try: input("\nاضغط Enter للإغلاق")
+    except EOF_ERRORS: pass
+    return rc
+EOF_ERRORS = (EOFError, KeyboardInterrupt)
+
+def find_q(p):
+    q = str(p.get("q", "")).strip()
+    if not (1 <= len(q) <= 100) or "\n" in q: raise ValueError("اكتب كلمة للبحث")
+    return q
+def zip_src(p):
+    d = safe_dir(p.get("path"))
+    if d == shared_root(): raise ValueError("ادخل مجلداً محدداً أولاً، لا يمكن ضغط الذاكرة كلها")
+    return d
+def arch_file(p):
+    f = safe_file(p.get("file"))
+    if not f.lower().endswith(ARCH): raise ValueError("ليس ملفاً مضغوطاً مدعوماً")
+    return f
 
 # كل زر: (القسم، العنوان، الشرح، الأداة المطلوبة، دالة بناء الأمر)
 ACTIONS = {
@@ -138,6 +414,17 @@ ACTIONS = {
              lambda p: ["nmap", "-sn", target(p)]),
  "services":("net", "الخدمات", "ما البرنامج ونسخته على كل منفذ", "nmap",
              lambda p: ["nmap", "-sT", "-sV", "--top-ports", "50", target(p)]),
+ "pubip":   ("net", "IP العام والمزوّد", "عنوانك كما يراه الإنترنت", None,
+             lambda p: SELF + ["--tool", "pubip"]),
+ "speed":   ("net", "قياس السرعة", "تحميل ورفع و Ping (~35MB)", None,
+             lambda p: SELF + ["--tool", "speed"]),
+ "dns":     ("hidden", "DNS", "", None, dns_cmd),
+ "ssl":     ("hidden", "SSL", "", None, lambda p: SELF + ["--tool", "ssl", domain(p)]),
+ "largest": ("hidden", "أكبر الملفات", "", None, lambda p: SELF + ["--tool", "largest", safe_dir(p.get("path"))]),
+ "findf":   ("hidden", "بحث عن ملف", "", None, lambda p: SELF + ["--tool", "findf", safe_dir(p.get("path")), find_q(p)]),
+ "zip":     ("hidden", "ضغط", "", None, lambda p: SELF + ["--tool", "zip", zip_src(p)]),
+ "unzip":   ("hidden", "فك الضغط", "", None, lambda p: SELF + ["--tool", "unzip", arch_file(p)]),
+ "share_setup": ("hidden", "تفعيل المشاركة", "", None, lambda p: SELF + ["--tool", "share_setup"]),
  "install": ("hidden", "تثبيت", "", None,
              lambda p: ["pkg", "install", "-y", (lambda v: v if RE_PKG.match(v) else (_ for _ in ()).throw(ValueError("اسم حزمة غير صالح")))(str(p.get("pkg", "")))]),
  "scrape":  ("hidden", "سحب", "", None, scrape_cmd),
@@ -148,6 +435,12 @@ ACTIONS = {
 }
 if ALLOW_SHELL:
     ACTIONS["shell"] = ("hidden", "أمر حر", "", None, lambda p: sh(str(p.get("cmd", "")).strip() or "true"))
+
+def resolve(aid):
+    if aid.startswith("c:") and aid[2:].isdigit():
+        i = int(aid[2:]); cb, _ = custom_buttons()
+        return ("custom", cb[i]["title"] if i < len(cb) else "زر", "", None, lambda p: custom_cmd(i, p))
+    return ACTIONS.get(aid)
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
@@ -180,18 +473,45 @@ class H(BaseHTTPRequestHandler):
         if r == "/api/meta":
             btns = [dict(id=k, sec=v[0], title=v[1], hint=v[2], tool=v[3], ok=(v[3] is None or shutil.which(v[3]) is not None))
                     for k, v in ACTIONS.items() if v[0] != "hidden"]
-            root = shared_root(); dl = os.path.join(root, "Download") if root else None
+            cb, cerr = custom_buttons(); cfg = cfg_load()
+            root = shared_root(); dl = default_dl() or None
             return self.send(200, dict(buttons=btns, scripts=files("scripts"), scraped=files("scraped")[:30], dir=SCRIPTS, sdir=SCRAPED, shell=ALLOW_SHELL,
-                                       tools={t: shutil.which(t) is not None for t in ("yt-dlp", "ffmpeg")},
+                                       tools={t: shutil.which(t) is not None for t in ("yt-dlp", "ffmpeg", "termux-notification")},
+                                       custom=[dict(id=f"c:{i}", title=str(b["title"]), hint=str(b.get("hint", "")), confirm=bool(b.get("confirm"))) for i, b in enumerate(cb)],
+                                       cerr=cerr, btns=BTNS, cfg={k: cfg.get(k) for k in ("q", "embed", "share_mode")},
                                        dl=(dl if dl and os.path.isdir(dl) else root), dlrel=(rel(dl if dl and os.path.isdir(dl) else root) if root else None)))
         if r == "/api/dirs":
             root = shared_root()
             if not root: return self.send(200, {"noperm": True})
             try: d0 = safe_dir(d.get("path"))
             except ValueError: d0 = root
-            try: subs = sorted((n for n in os.listdir(d0) if not n.startswith(".") and os.path.isdir(os.path.join(d0, n))), key=str.lower)
-            except OSError as e: subs = []
-            return self.send(200, {"path": d0, "rel": rel(d0), "root": d0 == root, "dirs": subs[:500], "writable": os.access(d0, os.W_OK)})
+            subs, fl = file_entries(d0)
+            res = {"path": d0, "rel": rel(d0), "root": d0 == root, "dirs": subs, "writable": os.access(d0, os.W_OK)}
+            if d.get("files"): res["files"] = fl
+            return self.send(200, res)
+        if r == "/api/fileop":
+            try:
+                f, op = safe_file(d.get("file")), d.get("op")
+                if op == "delete": os.remove(f); return self.send(200, {"ok": True})
+                if op in ("open", "share"):
+                    if not shutil.which("termux-open"): raise ValueError("termux-open غير متاح (يعمل داخل تيرمكس فقط)")
+                    subprocess.Popen(["termux-open"] + (["--send"] if op == "share" else []) + ["--", f], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return self.send(200, {"ok": True})
+                raise ValueError("عملية غير معروفة")
+            except (ValueError, OSError) as e: return self.send(400, {"error": str(e)})
+        if r == "/api/config":
+            try:
+                upd = {}
+                if "dest" in d: upd["dest"] = safe_dir(d["dest"])
+                if d.get("q") in QUAL: upd["q"] = d["q"]
+                if "embed" in d: upd["embed"] = bool(d["embed"])
+                if d.get("share_mode") in ("video", "mp3"): upd["share_mode"] = d["share_mode"]
+                cfg_save(upd); return self.send(200, {"ok": True})
+            except (ValueError, OSError) as e: return self.send(400, {"error": str(e)})
+        if r == "/api/btn_example":
+            if not os.path.exists(BTNS):
+                with open(BTNS, "w", encoding="utf-8") as f: json.dump(EXAMPLE_BTNS, f, ensure_ascii=False, indent=2)
+            return self.send(200, {"ok": True, "path": BTNS})
         if r == "/api/mkdir":
             try:
                 parent = safe_dir(d.get("path")); name = str(d.get("name", "")).strip()
@@ -200,7 +520,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, {"path": os.path.join(parent, name)})
             except (ValueError, OSError) as e: return self.send(400, {"error": str(e)})
         if r == "/api/preview":
-            try: return self.send(200, {"cmd": shlex.join(ACTIONS[d["action"]][4](d.get("params", {})))})
+            try: return self.send(200, {"cmd": shlex.join(resolve(str(d.get("action")))[4](d.get("params", {})))})
             except Exception as e: return self.send(200, {"error": str(e)})
         if r == "/api/view":
             try:
@@ -216,7 +536,7 @@ class H(BaseHTTPRequestHandler):
         self.send(404, {"error": "?"})
 
     def run(self, d):
-        a = ACTIONS.get(d.get("action"))
+        aid = str(d.get("action", "")); a = resolve(aid)
         if not a: return self.send(400, {"error": "زر غير معروف"})
         try: argv = a[4](d.get("params", {}))
         except Missing as e: return self.send(400, {"error": str(e), "missing": e.tool})
@@ -225,8 +545,10 @@ class H(BaseHTTPRequestHandler):
             p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                  cwd=HOME, env=dict(os.environ, PYTHONUNBUFFERED="1", TERM="dumb"), start_new_session=True)
         except FileNotFoundError:
-            return self.send(400, {"error": f"الأداة {argv[0]} غير مثبتة", "missing": argv[0]})
-        job = secrets.token_hex(6)
+            return self.send(400, {"error": f"الأداة {argv[0]} غير مثبتة", "missing": PKG.get(argv[0], argv[0])})
+        import time
+        job, t0, long_ = secrets.token_hex(6), time.time(), (aid in LONG or aid.startswith("c:"))
+        if long_: wake(True)
         with LOCK: JOBS[job] = p
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8"); self.send_header("X-Job", job); self.end_headers()
@@ -234,12 +556,17 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(f"$ {shlex.join(argv)}\n".encode()); self.wfile.flush()
             while (c := os.read(p.stdout.fileno(), 4096)):
                 self.wfile.write(c); self.wfile.flush()
-            self.wfile.write(f"\n__EXIT__{p.wait()}\n".encode())
+            rc = p.wait()
+            self.wfile.write(f"\n__EXIT__{rc}\n".encode())
         except (BrokenPipeError, ConnectionResetError):
             try: os.killpg(p.pid, signal.SIGTERM)
             except Exception: pass
         finally:
             with LOCK: JOBS.pop(job, None)
+            if long_: wake(False)
+            rc = p.wait()
+            if time.time() - t0 > 15:
+                notify("لوحة تيرمكس", f"{a[1]}: " + ("✔ انتهى" if rc == 0 else "■ أُوقف" if rc < 0 else f"✖ فشل (رمز {rc})"))
 
 
 # =================== أداة سحب البيانات (Scraper) ===================
@@ -380,7 +707,8 @@ PAGE = r"""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 .dots{text-align:center;color:var(--m);font-size:11px;margin:-4px 0 6px}
 .pane{display:none;animation:f .18s}.pane.on{display:block}@keyframes f{from{opacity:.3}to{opacity:1}}
 h4{margin:14px 0 6px;color:var(--m);font-size:13px;font-weight:500}
-input,select{width:100%;background:var(--c);color:var(--t);border:1px solid var(--l);border-radius:10px;padding:10px;font:15px monospace;direction:ltr}
+input,select,textarea{width:100%;background:var(--c);color:var(--t);border:1px solid var(--l);border-radius:10px;padding:10px;font:15px monospace;direction:ltr}
+textarea{resize:vertical;min-height:46px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .b{background:var(--c);border:1px solid var(--l);border-radius:12px;padding:12px;text-align:right;color:var(--t);position:relative}
 .b b{display:block;font-size:15px}.b small{color:var(--m);font-size:12px}
@@ -393,6 +721,12 @@ input,select{width:100%;background:var(--c);color:var(--t);border:1px solid var(
 .dest{display:flex;align-items:center;gap:8px;background:var(--c);border:1px dashed var(--g);border-radius:10px;padding:10px;margin-top:6px}
 .dest span{flex:1;direction:ltr;text-align:right;font:13px monospace;word-break:break-all}
 label.ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--m)}label.ck input{width:auto}
+.note{color:var(--m);font-size:12px;margin-top:4px}
+.fl{border:1px solid var(--l);border-radius:10px;overflow:hidden;margin-top:6px}
+.fl>div{display:flex;align-items:center;gap:6px;padding:9px 10px;border-bottom:1px solid var(--l)}.fl>div:last-child{border-bottom:0}
+.fl .n{flex:1;min-width:0;overflow:hidden}.fl .n b{display:block;font-weight:500;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:ltr;text-align:right}
+.fl .n small{color:var(--m);font-size:11px}.fl button{background:transparent;border:1px solid var(--l);color:var(--t);border-radius:8px;padding:5px 7px;font-size:13px}
+.fl .d{cursor:pointer}.empty{color:var(--m);font-size:13px;padding:10px}
 #hist span{display:inline-block;background:var(--c);border:1px solid var(--l);border-radius:16px;padding:3px 10px;margin:3px;font-size:12px}
 #out{position:fixed;bottom:0;left:0;right:0;height:42vh;background:#010409;border-top:1px solid var(--l);display:flex;flex-direction:column;z-index:6}
 .bar{display:flex;gap:6px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--l)}.bar span{flex:1;font-size:13px;color:var(--m)}
@@ -402,7 +736,7 @@ label.ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--m)}l
 #pk{position:fixed;inset:0;background:#000a;z-index:9;display:flex;align-items:flex-end}
 #pk[hidden]{display:none}
 .sheet{background:var(--bg);border-top:1px solid var(--l);border-radius:16px 16px 0 0;width:100%;max-height:85vh;display:flex;flex-direction:column;padding:12px}
-#pkp{direction:ltr;text-align:right;font:13px monospace;color:var(--g);word-break:break-all;margin:4px 0 8px}
+#pkp,.path{direction:ltr;text-align:right;font:13px monospace;color:var(--g);word-break:break-all;margin:4px 0 8px}
 #pkl{flex:1;overflow:auto;border:1px solid var(--l);border-radius:10px;min-height:30vh}
 #pkl div{padding:12px;border-bottom:1px solid var(--l)}#pkl div:active{background:var(--c)}
 .chips span{display:inline-block;border:1px solid var(--l);border-radius:14px;padding:3px 10px;margin:2px;font-size:12px}
@@ -410,29 +744,36 @@ label.ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--m)}l
 <div class="top"><b>لوحة تيرمكس</b><a href="intent:#Intent;package=com.termux;end">الطرفية ↗</a></div>
 <nav id="tabs">
  <button data-t="net">🌐 الشبكة</button><button data-t="device">📱 الجهاز</button><button data-t="dl">⬇ التحميل</button>
- <button data-t="scrape">🕸 السحب</button><button data-t="more">📜 سكربتاتي</button>
+ <button data-t="files">📂 الملفات</button><button data-t="scrape">🕸 السحب</button><button data-t="more">📜 سكربتاتي</button>
 </nav>
 <div class="dots" id="dots"></div>
 
 <section class="pane" id="p-net">
  <input id="tg" placeholder="الهدف: 192.168.1.1" oninput="localStorage.tg=this.value">
  <h4>أدوات الشبكة</h4><div class="grid" id="net"></div>
+ <h4>فحص موقع</h4>
+ <input id="dm" placeholder="example.com" oninput="localStorage.dm=this.value">
+ <div class="row"><select id="dt"><option>A</option><option>AAAA</option><option>MX</option><option>TXT</option><option>NS</option><option>CNAME</option></select>
+ <button class="btn" onclick="go('dns',{domain:dm.value,type:dt.value})">DNS</button><button class="btn" onclick="go('ssl',{domain:dm.value})">🔒 شهادة SSL</button></div>
+ <div class="note">A = عنوان السيرفر، MX = خوادم البريد، TXT = نصوص التحقق، NS = من يدير النطاق.</div>
 </section>
 
 <section class="pane" id="p-device">
  <h4>الجهاز</h4><div class="grid" id="device"></div>
+ <div class="note">💡 أثناء أي أمر طويل تمنع اللوحة الهاتف من السكون تلقائياً، وترسل لك إشعاراً عند الانتهاء إذا استغرق أكثر من 15 ثانية (الإشعار يحتاج تطبيق Termux:API). <span id="ntf"></span></div>
 </section>
 
 <section class="pane" id="p-dl">
  <h4>الأدوات</h4>
  <div class="tool"><span><b>yt-dlp</b> · يحمّل من يوتيوب وآلاف المواقع</span><b id="t-yt"></b></div>
- <div class="tool"><span><b>ffmpeg</b> · لدمج الجودة العالية وتحويل MP3</span><b id="t-ff"></b></div>
- <h4>رابط الفيديو</h4>
- <input id="yu" placeholder="https://youtube.com/watch?v=...">
+ <div class="tool"><span><b>ffmpeg</b> · لدمج الجودة العالية وتحويل MP3 والقص</span><b id="t-ff"></b></div>
+ <h4>الروابط</h4>
+ <textarea id="yu" rows="2" placeholder="رابط واحد… أو عدة روابط، كل رابط في سطر (طابور)" oninput="qc()"></textarea>
+ <div class="note" id="yqn"></div>
  <h4>مكان الحفظ</h4>
  <div class="dest"><span id="dd">لم يُحدَّد</span><button class="btn s" onclick="openPick()">📁 تغيير</button></div>
- <div class="row"><select id="yq"><option value="best">أفضل جودة</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option><option value="360">360p</option></select></div>
- <div class="row"><label class="ck"><input type="checkbox" id="ypl">قائمة تشغيل كاملة</label><label class="ck"><input type="checkbox" id="yem" checked>أضف الغلاف والمعلومات</label></div>
+ <div class="row"><select id="yq" onchange="saveCfg({q:this.value})"><option value="best">أفضل جودة</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option><option value="360">360p</option></select></div>
+ <div class="row"><label class="ck"><input type="checkbox" id="ypl">قائمة تشغيل كاملة</label><label class="ck"><input type="checkbox" id="yem" checked onchange="saveCfg({embed:this.checked})">أضف الغلاف والمعلومات</label></div>
  <h4>تحميل</h4>
  <div class="grid">
   <button class="b" onclick="yt('video')"><b>🎬 فيديو</b><small>بالجودة المختارة (MP4)</small></button>
@@ -440,12 +781,30 @@ label.ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--m)}l
   <button class="b" onclick="yt('subs')"><b>💬 الترجمة</b><small>عربي وإنجليزي (SRT)</small></button>
   <button class="b" onclick="yt('thumb')"><b>🖼 الصورة المصغرة</b><small>غلاف الفيديو (JPG)</small></button>
  </div>
+ <h4>✂ قص مقطع (جزء من الفيديو فقط)</h4>
+ <div class="row"><input id="cs" placeholder="من 1:30"><input id="ce" placeholder="إلى 2:45"><button class="btn" onclick="yt('clip')">✂ قص وحمّل</button></div>
  <h4>قبل التحميل</h4>
  <div class="grid">
   <button class="b" onclick="yt('info')"><b>ℹ معلومات</b><small>العنوان والمدة والقناة</small></button>
   <button class="b" onclick="yt('formats')"><b>📋 الجودات المتاحة</b><small>كل الصيغ والأحجام</small></button>
   <button class="b" onclick="go('ytinstall',{},load)"><b>🔄 تحديث yt-dlp</b><small>إذا توقف التحميل فجأة</small></button>
  </div>
+ <h4>📲 المشاركة من يوتيوب</h4>
+ <div class="row"><select id="sh" onchange="saveCfg({share_mode:this.value})"><option value="video">عند المشاركة: حمّل فيديو</option><option value="mp3">عند المشاركة: حمّل صوت MP3</option></select><button class="btn" onclick="go('share_setup',{})">تفعيل</button></div>
+ <div class="note">بعد التفعيل: في يوتيوب اضغط مشاركة ← Termux، فيبدأ التحميل وحده إلى مكان الحفظ أعلاه.</div>
+ <h4>آخر التحميلات <small>(في مجلد الحفظ)</small></h4>
+ <div class="fl" id="dlf"></div>
+</section>
+
+<section class="pane" id="p-files">
+ <h4>ذاكرة الهاتف</h4>
+ <div class="row"><div class="path" id="fp" style="flex:1"></div><button class="btn s" id="fup" onclick="fUp()">⬆ أعلى</button></div>
+ <div class="grid">
+  <button class="b" onclick="go('largest',{path:FD.path})"><b>📊 أكبر الملفات</b><small>في هذا المجلد وما تحته</small></button>
+  <button class="b" onclick="if(confirm('ضغط المجلد «'+FD.rel+'» إلى ZIP؟'))go('zip',{path:FD.path},fLoad)"><b>🗜 ضغط المجلد</b><small>إلى ملف ZIP بجانبه</small></button>
+ </div>
+ <div class="row"><input id="fq" placeholder="ابحث عن ملف بالاسم" style="direction:rtl" onkeydown="event.key=='Enter'&&go('findf',{path:FD.path,q:fq.value})"><button class="btn" onclick="go('findf',{path:FD.path,q:fq.value})">🔍 ابحث</button></div>
+ <div class="fl" id="ff"></div>
 </section>
 
 <section class="pane" id="p-scrape">
@@ -460,6 +819,10 @@ label.ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--m)}l
 </section>
 
 <section class="pane" id="p-more">
+ <h4>⭐ أزراري</h4>
+ <div class="grid" id="custom"></div>
+ <div class="row"><button class="btn s" onclick="mkBtns()">أنشئ ملف أمثلة</button><button class="btn s" onclick="load()">🔄 أعد التحميل</button></div>
+ <div class="note">أضف أزرارك في الملف <code id="bp"></code> (افتحه بـ nano من تيرمكس). كل زر: title و hint و cmd، واستخدم {target} لخانة الهدف، و "confirm": true لطلب تأكيد.</div>
  <h4>سكربتاتي <small id="sd"></small></h4>
  <div class="row"><select id="sc"></select><button class="btn s" onclick="view('scripts',sc.value)">اقرأ</button><button class="btn" onclick="go('script',{file:sc.value})">شغّل</button></div>
  <div id="shbox" hidden><h4>أمر حر</h4><div class="row"><input id="cm" placeholder="ls -la" onkeydown="event.key=='Enter'&&go('shell',{cmd:cm.value})"><button class="btn" onclick="go('shell',{cmd:cm.value})">نفّذ</button></div></div>
@@ -477,39 +840,68 @@ label.ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--m)}l
 <div id="out"><div class="bar"><span id="st">جاهز</span>
 <button class="btn s" onclick="stopJob()">إيقاف</button><button class="btn s" onclick="navigator.clipboard.writeText(o.textContent)">نسخ</button><button class="btn s" onclick="o.textContent=''">مسح</button></div><pre id="o"></pre></div>
 <script>
-const T="__T__";let job=null,M,PK=null;
-const $=id=>document.getElementById(id),o=$('o'),st=$('st'),tg=$('tg'),sc=$('sc'),cm=$('cm'),su=$('su'),sm=$('sm'),sw=$('sw'),sp=$('sp'),sf=$('sf'),rs=$('rs'),pk=$('pk');
+const T="__T__";let job=null,M,PK=null,FD=null;
+const $=id=>document.getElementById(id),o=$('o'),st=$('st'),tg=$('tg'),sc=$('sc'),cm=$('cm'),su=$('su'),sm=$('sm'),sw=$('sw'),sp=$('sp'),sf=$('sf'),rs=$('rs'),pk=$('pk'),dm=$('dm'),dt=$('dt'),fq=$('fq');
 const api=(p,b)=>fetch(p,{method:"POST",headers:{"X-Token":T},body:JSON.stringify(b||{})});
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const say=(t,c)=>{const s=document.createElement('span');if(c)s.className=c;s.textContent=t;o.append(s);o.scrollTop=1e9};
-tg.value=localStorage.tg||"";
+const hs=n=>{for(const u of ['B','KB','MB','GB']){if(n<1024)return (u=='B'?n:n.toFixed(1))+' '+u;n/=1024}return n.toFixed(1)+' TB'};
+const ago=t=>{const s=Date.now()/1000-t;return s<3600?Math.max(1,s/60|0)+' د':s<86400?(s/3600|0)+' س':(s/86400|0)+' يوم'};
+tg.value=localStorage.tg||"";dm.value=localStorage.dm||"";
 // ---------- الأقسام + السحب بالإصبع ----------
 const TABS=[...document.querySelectorAll('#tabs button')].map(b=>b.dataset.t);
 function tab(n){if(!TABS.includes(n))n=TABS[0];localStorage.tab=n;
  document.querySelectorAll('#tabs button').forEach(b=>{const on=b.dataset.t==n;b.classList.toggle('on',on);if(on)b.scrollIntoView({inline:'center',block:'nearest'})});
  document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('on',p.id=='p-'+n));
- $('dots').textContent=TABS.map(t=>t==n?'●':'○').join(' ');}
+ $('dots').textContent=TABS.map(t=>t==n?'●':'○').join(' ');
+ if(n=='files'&&M)fLoad();if(n=='dl'&&M)dlList();}
 document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>tab(b.dataset.t));
 let sx=null,sy=0;
-document.addEventListener('touchstart',e=>{const t=e.target;if(t.closest('#out,#pk,#tabs,input,select'))return sx=null;sx=e.touches[0].clientX;sy=e.touches[0].clientY},{passive:true});
+document.addEventListener('touchstart',e=>{const t=e.target;if(t.closest('#out,#pk,#tabs,input,select,textarea'))return sx=null;sx=e.touches[0].clientX;sy=e.touches[0].clientY},{passive:true});
 document.addEventListener('touchend',e=>{if(sx==null)return;const dx=e.changedTouches[0].clientX-sx,dy=e.changedTouches[0].clientY-sy;sx=null;
  if(Math.abs(dx)<70||Math.abs(dy)>Math.abs(dx)*0.6)return;const i=TABS.indexOf(localStorage.tab);tab(TABS[Math.max(0,Math.min(TABS.length-1,i+(dx>0?1:-1)))]);},{passive:true});
-tab(localStorage.tab);
 // ---------- تحميل البيانات ----------
 async function load(){M=await (await api("/api/meta")).json();
  for(const s of ["net","device"])$(s).innerHTML=M.buttons.filter(b=>b.sec==s).map(b=>
   `<button class="b ${b.ok?'':'off'}" onclick="${b.ok?`go('${b.id}')`:`install('${b.tool}')`}"><b>${esc(b.title)}</b><small>${esc(b.hint)}</small></button>`).join('');
+ $('custom').innerHTML=(M.cerr?`<div class="note er">${esc(M.cerr)}</div>`:'')+(M.custom.map(b=>
+  `<button class="b" onclick="cbtn('${b.id}',${b.confirm})"><b>${esc(b.title)}</b><small>${esc(b.hint)}</small></button>`).join('')||'<div class="note">لا توجد أزرار بعد.</div>');
+ $('bp').textContent=M.btns;
  sc.innerHTML=M.scripts.map(f=>`<option>${esc(f)}</option>`).join('')||'<option value="">لا توجد سكربتات</option>';
  rs.innerHTML=M.scraped.map(f=>`<option>${esc(f)}</option>`).join('')||'<option value="">لا توجد نتائج بعد</option>';
  $('sd').textContent=M.dir;$('shbox').hidden=!M.shell;hist();
  toolRow('t-yt','yt-dlp',M.tools['yt-dlp']);toolRow('t-ff','ffmpeg',M.tools.ffmpeg);
- if(!localStorage.dest&&M.dl){localStorage.dest=M.dl;localStorage.destRel=M.dlrel;}showDest();}
+ $('ntf').innerHTML=M.tools['termux-notification']?'<span class="yes">✔ الإشعارات تعمل</span>':'<span class="no">الإشعارات غير مفعلة: ثبّت تطبيق Termux:API ثم <a href="#" onclick="install(\'termux-api\');return false" style="color:var(--g)">termux-api</a></span>';
+ if(M.cfg.q)$('yq').value=M.cfg.q;if(M.cfg.embed!=null)$('yem').checked=M.cfg.embed;if(M.cfg.share_mode)$('sh').value=M.cfg.share_mode;
+ if(M.dl){localStorage.dest=M.dl;localStorage.destRel=M.dlrel;}
+ showDest();if(localStorage.tab=='files')fLoad();if(localStorage.tab=='dl')dlList();}
 function toolRow(id,t,ok){$(id).innerHTML=ok?'<span class="yes">✔ مثبتة</span>':`<button class="btn" onclick="install('${t}')">ثبّت</button>`;}
 function showDest(){$('dd').textContent=localStorage.destRel||'اضغط «تغيير» لاختيار مجلد';}
+function saveCfg(c){api("/api/config",c);}
 function install(t){if(!confirm(`الأداة ${t} غير مثبتة. تثبيتها الآن؟`))return;t=='yt-dlp'?go('ytinstall',{},load):go('install',{pkg:t},load);}
 function hist(){const h=JSON.parse(localStorage.h||"[]");
  $('hist').innerHTML=h.map(c=>`<span onclick="navigator.clipboard.writeText(this.textContent);st.textContent='نُسخ الأمر'">${esc(c)}</span>`).join('')||'<small style="color:var(--m)">لا شيء بعد. اضغط على أمر لنسخه.</small>';}
-function yt(mode){go('yt',{url:$('yu').value.trim(),mode,q:$('yq').value,pl:$('ypl').checked,embed:$('yem').checked,dest:localStorage.dest||''},load);}
+function cbtn(id,c){if(c&&!confirm('متأكد من تشغيل هذا الزر؟'))return;go(id,{target:tg.value.trim()});}
+async function mkBtns(){const r=await (await api("/api/btn_example")).json();st.textContent='الملف جاهز: '+r.path;load();}
+function qc(){const n=$('yu').value.split(/\s+/).filter(Boolean).length;$('yqn').textContent=n>1?`📥 طابور: ${n} روابط ستتحمّل واحداً بعد الآخر`:'';}
+function yt(mode){go('yt',{urls:$('yu').value,mode,q:$('yq').value,pl:$('ypl').checked,embed:$('yem').checked,start:$('cs').value.trim(),end:$('ce').value.trim(),dest:localStorage.dest||''},()=>{load();});}
+// ---------- قوائم الملفات ----------
+function rows(r,nav){const d=nav?r.dirs.map(n=>`<div class="d" data-d="${esc(r.path+'/'+n)}"><div class="n"><b>📁 ${esc(n)}</b></div><span>›</span></div>`).join(''):'';
+ const f=(nav?r.files:r.files.slice(0,10)).map(x=>{const p=esc(r.path+'/'+x.n);return `<div><div class="n"><b>${esc(x.n)}</b><small>${hs(x.s)} · منذ ${ago(x.m)}</small></div>
+  <button data-op="open" data-f="${p}">▶</button><button data-op="share" data-f="${p}">↗</button>${x.a?`<button data-op="unzip" data-f="${p}">📦</button>`:''}<button data-op="delete" data-f="${p}">🗑</button></div>`}).join('');
+ return d+f||'<div class="empty">لا توجد ملفات هنا</div>';}
+function bindOps(el,refresh){el.onclick=async e=>{const d=e.target.closest('[data-d]');if(d){localStorage.fdir=d.dataset.d;return fLoad();}
+ const b=e.target.closest('[data-op]');if(!b)return;const f=b.dataset.f,op=b.dataset.op,n=f.split('/').pop();
+ if(op=='unzip')return go('unzip',{file:f},refresh);
+ if(op=='delete'&&!confirm(`حذف «${n}» نهائياً؟`))return;
+ const r=await (await api("/api/fileop",{file:f,op})).json();if(r.error)return say('\n⚠ '+r.error+'\n','er');
+ st.textContent=op=='delete'?'حُذف '+n:op=='share'?'اختر التطبيق للمشاركة':'يُفتح '+n;if(op=='delete')refresh();};}
+async function noPerm(el){el.innerHTML=`<div class="empty">لا يوجد وصول لذاكرة الهاتف بعد.<br><br><button class="btn" onclick="go('storage',{},load)">السماح بالوصول للذاكرة</button></div>`;}
+async function fLoad(){const r=await (await api("/api/dirs",{path:localStorage.fdir||'',files:true})).json();const el=$('ff');
+ if(r.noperm){FD=null;return noPerm(el);}FD=r;localStorage.fdir=r.path;$('fp').textContent=r.rel;$('fup').disabled=r.root;el.innerHTML=rows(r,true);bindOps(el,fLoad);}
+function fUp(){if(FD&&!FD.root){localStorage.fdir=FD.path.replace(/\/[^\/]+$/,'');fLoad();}}
+async function dlList(){const el=$('dlf');if(!localStorage.dest)return el.innerHTML='<div class="empty">اختر مجلد الحفظ أولاً</div>';
+ const r=await (await api("/api/dirs",{path:localStorage.dest,files:true})).json();if(r.noperm)return noPerm(el);el.innerHTML=rows(r,false);bindOps(el,dlList);}
 // ---------- منتقي المجلدات ----------
 async function openPick(){pk.hidden=false;await pick(localStorage.dest||'');}
 async function pick(path){const r=await (await api("/api/dirs",{path})).json();
@@ -523,7 +915,7 @@ async function pick(path){const r=await (await api("/api/dirs",{path})).json();
 function pickUp(){if(PK&&!PK.root)pick(PK.path.replace(/\/[^\/]+$/,''));}
 async function mk(){if(!PK)return;const n=prompt('اسم المجلد الجديد:');if(!n)return;
  const r=await (await api("/api/mkdir",{path:PK.path,name:n})).json();if(r.error)return alert(r.error);pick(r.path);}
-function choose(){if(!PK)return;if(!PK.writable)return alert('لا يمكن الحفظ في هذا المجلد');localStorage.dest=PK.path;localStorage.destRel=PK.rel;showDest();pk.hidden=true;st.textContent='سيُحفظ في: '+PK.rel;}
+function choose(){if(!PK)return;if(!PK.writable)return alert('لا يمكن الحفظ في هذا المجلد');localStorage.dest=PK.path;localStorage.destRel=PK.rel;saveCfg({dest:PK.path});showDest();pk.hidden=true;st.textContent='سيُحفظ في: '+PK.rel;dlList();}
 // ---------- التشغيل ----------
 async function go(id,p,after){
  if(job){st.textContent="يوجد أمر يعمل، أوقفه أولاً";return;}
@@ -541,10 +933,14 @@ async function go(id,p,after){
  job=null;st.textContent="جاهز";if(after)after();}
 async function stopJob(){if(job)await api("/api/stop",{job});}
 async function view(kind,f){if(!f)return;const r=await (await api("/api/view",{kind,file:f})).json();say(`\n----- ${f} -----\n${r.code??r.error}\n`);}
-load();
+tab(localStorage.tab);load();
 </script></body></html>"""
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--tool":
+        sys.exit(tools_main(sys.argv[2], sys.argv[3:]))
+    if len(sys.argv) >= 3 and sys.argv[1] == "--share":
+        sys.exit(share_main(sys.argv[2]))
     if len(sys.argv) >= 7 and sys.argv[1] == "--scrape":
         sys.exit(scraper_main(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6]))
     url = f"http://{HOST}:{PORT}/?t={TOKEN}"
