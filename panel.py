@@ -637,7 +637,7 @@ class H(BaseHTTPRequestHandler):
             except (ValueError, OSError) as e: return self.send(400, {"error": str(e)})
         if r == "/api/aikey":
             k = str(d.get("key", "")).strip()
-            if k and not re.match(r"^[A-Za-z0-9_\-]{20,200}$", k): return self.send(400, {"error": "شكل المفتاح غير صحيح (انسخه كاملاً بدون مسافات)"})
+            if k and not re.match(r"^[A-Za-z0-9_.\-]{20,300}$", k): return self.send(400, {"error": "شكل المفتاح غير صحيح (انسخه كاملاً بدون مسافات)"})
             try: ai_key_save(k); return self.send(200, {"ok": True, "saved": bool(k)})
             except OSError as e: return self.send(400, {"error": str(e)})
         if r == "/api/btn_example":
