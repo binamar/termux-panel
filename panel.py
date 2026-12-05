@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-لوحة تيرمكس (v0.6) - أقسام، تحميل، ملفات، فحص مواقع، سحب + تلخيص بالذكاء الاصطناعي (Gemini)
+لوحة تيرمكس (v0.7) - مدير ملفات ومحرر، تحميل، فحص مواقع، سحب + تلخيص بالذكاء الاصطناعي (Gemini)
 تشغيل:  python panel.py                 (أزرار محددة فقط)
         python panel.py --allow-shell   (يفعّل خانة الأمر الحر)
 بايثون فقط، بدون أي مكتبة إضافية.
@@ -31,13 +31,14 @@ def target(p):
 
 def files(kind):
     d, ext = DIRS[kind]
+    if kind == "scraped": d = scrape_dir()
     return sorted((f for f in os.listdir(d) if f.endswith(ext)), key=lambda f: -os.path.getmtime(os.path.join(d, f)))
 
 def file_path(p, kind="scripts"):
     f = str(p.get("file", ""))
     if kind not in DIRS or f not in files(kind):
         raise ValueError("الملف غير موجود")
-    return os.path.join(DIRS[kind][0], f)
+    return os.path.join(scrape_dir() if kind == "scraped" else DIRS[kind][0], f)
 
 script_path = file_path
 RE_URL = re.compile(r"^https?://[^\s'\"<>]{1,1000}$")
@@ -65,6 +66,15 @@ AI_TASKS = {
  "ask":      ("سؤال", "أجب عن سؤال المستخدم بالعربية بالاعتماد على المحتوى التالي فقط. إذا لم تجد الإجابة في المحتوى فقل ذلك بوضوح."),
 }
 AI_MODELS = ("gemini-flash-latest", "gemini-flash-lite-latest", "gemini-pro-latest")
+
+def scrape_dir():
+    s = cfg_load().get("sdest")
+    if s:
+        try:
+            rp = fm_path(s, "dir")
+            if os.access(rp, os.W_OK): return rp
+        except ValueError: pass
+    return SCRAPED
 
 def ai_key():
     k = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -171,7 +181,7 @@ def ai_main(path, task, q):
         print(f"✖ {e}"); return 1
     print("=" * 40 + "\n" + result + "\n" + "=" * 40)
     base = re.sub(r"(-table\d+)?\.(json|txt|csv|md)$", "", os.path.basename(path))
-    out = os.path.join(SCRAPED, f"{base}-ai-{task}-{datetime.now().strftime('%H%M%S')}.md")
+    out = os.path.join(os.path.dirname(path), f"{base}-ai-{task}-{datetime.now().strftime('%H%M%S')}.md")
     with open(out, "w", encoding="utf-8") as f:
         f.write(f"# {label}\n\n- المصدر: {os.path.basename(path)}\n- النموذج: {model}\n" + (f"- السؤال: {q}\n" if task == "ask" else "") + f"\n{result}\n")
     print(f"\n💾 حُفظ في: {out}")
@@ -203,6 +213,160 @@ def rel(p):
     return "الذاكرة" if r == "." else "الذاكرة/" + r
 
 RE_DIRNAME = re.compile(r"^[^/\\\x00]{1,80}$")
+
+# =================== مدير الملفات: جذران مسموحان (ذاكرة الهاتف + مجلد تيرمكس) ===================
+HOME_R = os.path.realpath(HOME)
+def roots():
+    r = [("الذاكرة", shared_root()), ("تيرمكس", HOME_R)]
+    return [(n, x) for n, x in r if x]
+
+def in_roots(rp):
+    return any(rp == x or rp.startswith(x + os.sep) for _, x in roots())
+
+def fm_path(path, kind="any"):
+    path = str(path or "").strip()
+    if not path or "\x00" in path: raise ValueError("مسار فارغ")
+    rp = os.path.realpath(path if os.path.isabs(path) else os.path.join(shared_root() or HOME_R, path))
+    if not in_roots(rp): raise ValueError("المسار خارج الأماكن المسموحة (ذاكرة الهاتف ومجلد تيرمكس)")
+    if kind == "dir" and not os.path.isdir(rp): raise ValueError("المجلد غير موجود")
+    if kind == "file" and not os.path.isfile(rp): raise ValueError("الملف غير موجود")
+    if kind == "exists" and not os.path.lexists(rp): raise ValueError("غير موجود: " + os.path.basename(rp))
+    return rp
+
+def fm_item(path):
+    """مثل fm_path لكن لا يتبع الرابط الرمزي الأخير: حذف/نقل رابط يؤثر على الرابط نفسه لا على ما يشير إليه."""
+    path = str(path or "").strip().rstrip("/")
+    if not path or "\x00" in path or not os.path.isabs(path): raise ValueError("مسار غير صالح")
+    parent = os.path.realpath(os.path.dirname(path)); rp = os.path.join(parent, os.path.basename(path))
+    if os.path.basename(path) in ("", ".", "..") or not in_roots(parent): raise ValueError("المسار خارج الأماكن المسموحة (ذاكرة الهاتف ومجلد تيرمكس)")
+    if not os.path.lexists(rp): raise ValueError("غير موجود: " + os.path.basename(rp))
+    st_dir = os.path.join(HOME_R, "storage")
+    if is_root(os.path.realpath(rp)) or rp == st_dir or parent == st_dir:
+        raise ValueError("عنصر محمي (روابط الذاكرة التي أنشأها termux-setup-storage)")
+    return rp
+
+def fm_rel(p):
+    for n, x in sorted(roots(), key=lambda t: -len(t[1])):
+        if p == x: return n
+        if p.startswith(x + os.sep): return n + "/" + os.path.relpath(p, x)
+    return p
+
+def fm_name(name):
+    name = str(name or "").strip()
+    if not RE_DIRNAME.match(name) or name in (".", ".."): raise ValueError("اسم غير صالح (بدون / ولا يزيد عن 80 حرفاً)")
+    return name
+
+def fm_free(dst):
+    """اسم غير مستخدم: ملف.txt ← ملف (1).txt"""
+    if not os.path.lexists(dst): return dst
+    d, b = os.path.split(dst); stem, ext = os.path.splitext(b)
+    if os.path.isdir(dst): stem, ext = b, ""
+    i = 1
+    while os.path.lexists(os.path.join(d, f"{stem} ({i}){ext}")): i += 1
+    return os.path.join(d, f"{stem} ({i}){ext}")
+
+def is_root(rp): return any(rp == x for _, x in roots())
+
+def is_text(path, size):
+    if size > EDIT_MAX: return False
+    try:
+        with open(path, "rb") as f: b = f.read(4096)
+    except OSError: return False
+    if b"\x00" in b: return False
+    try: b.decode("utf-8"); return True
+    except UnicodeDecodeError as e: return e.start > 4090   # حرف مقطوع في نهاية العينة
+EDIT_MAX = 2_000_000
+PROTECT = lambda rp: rp in (os.path.realpath(__file__), os.path.realpath(SECRET), os.path.realpath(CFG))
+
+def fm_list(d0, hidden=False, sort="name"):
+    dirs, fl = [], []
+    try:
+        with os.scandir(d0) as it:
+            for e in it:
+                if e.name.startswith(".") and not hidden: continue
+                try:
+                    st = e.stat()
+                    if e.is_dir(): dirs.append({"n": e.name, "m": int(st.st_mtime), "dir": True})
+                    else:
+                        fl.append({"n": e.name, "s": st.st_size, "m": int(st.st_mtime), "a": e.name.lower().endswith(ARCH)})
+                except OSError: pass
+    except OSError as e: raise ValueError(f"لا يمكن فتح المجلد: {e.strerror}")
+    key = {"name": lambda x: x["n"].lower(), "date": lambda x: -x["m"], "size": lambda x: -x.get("s", 0)}.get(sort, lambda x: x["n"].lower())
+    dirs.sort(key=key if sort != "size" else (lambda x: x["n"].lower())); fl.sort(key=key)
+    return dirs[:2000], fl[:3000]
+
+def fm_op(op, d):
+    """ينفّذ عمليات مدير الملفات ويعيد dict."""
+    if op == "list":
+        d0 = fm_path(d.get("path") or (shared_root() or HOME_R), "dir")
+        dirs, fl = fm_list(d0, bool(d.get("hidden")), d.get("sort", "name"))
+        return {"path": d0, "rel": fm_rel(d0), "root": is_root(d0), "dirs": dirs, "files": fl, "writable": os.access(d0, os.W_OK),
+                "roots": [{"n": n, "p": x} for n, x in roots()], "noperm": shared_root() is None}
+    if op in ("copy", "move"):
+        dest = fm_path(d.get("dest"), "dir"); done, errs = 0, []
+        for it in (d.get("items") or [])[:500]:
+            try:
+                src = fm_item(it)
+                if is_root(src) or PROTECT(os.path.realpath(src)): raise ValueError("لا يمكن نقل/نسخ هذا العنصر")
+                if os.path.isdir(src) and not os.path.islink(src) and (dest == src or dest.startswith(src + os.sep)): raise ValueError("لا يمكن وضع مجلد داخل نفسه")
+                tgt = os.path.join(dest, os.path.basename(src))
+                if op == "move" and os.path.dirname(src) == dest: continue
+                tgt = fm_free(tgt)
+                if op == "copy": (shutil.copytree(src, tgt, symlinks=True) if os.path.isdir(src) and not os.path.islink(src) else shutil.copy2(src, tgt, follow_symlinks=False))
+                else: shutil.move(src, tgt)
+                done += 1
+            except (ValueError, OSError, shutil.Error) as e: errs.append(f"{os.path.basename(str(it))}: {e}")
+        return {"ok": True, "done": done, "errors": errs}
+    if op == "delete":
+        done, errs = 0, []
+        for it in (d.get("items") or [])[:500]:
+            try:
+                rp = fm_item(it)
+                if is_root(rp) or PROTECT(os.path.realpath(rp)) or rp in (os.path.join(HOME_R, "storage"),): raise ValueError("عنصر محمي لا يُحذف")
+                if os.path.isdir(rp) and not os.path.islink(rp): shutil.rmtree(rp)
+                else: os.remove(rp)
+                done += 1
+            except (ValueError, OSError) as e: errs.append(f"{os.path.basename(str(it))}: {e}")
+        return {"ok": True, "done": done, "errors": errs}
+    if op == "rename":
+        src = fm_item(d.get("path"))
+        if is_root(src) or PROTECT(os.path.realpath(src)): raise ValueError("عنصر محمي")
+        tgt = os.path.join(os.path.dirname(src), fm_name(d.get("name")))
+        if os.path.lexists(tgt): raise ValueError("يوجد عنصر بهذا الاسم")
+        os.rename(src, tgt); return {"ok": True, "path": tgt}
+    if op in ("mkdir", "newfile"):
+        parent = fm_path(d.get("path"), "dir"); tgt = os.path.join(parent, fm_name(d.get("name")))
+        if os.path.lexists(tgt): raise ValueError("يوجد عنصر بهذا الاسم")
+        if op == "mkdir": os.makedirs(tgt)
+        else: open(tgt, "x", encoding="utf-8").close()
+        return {"ok": True, "path": tgt}
+    if op == "read":
+        f = fm_path(d.get("path"), "file"); s = os.path.getsize(f)
+        if s > EDIT_MAX: raise ValueError(f"الملف كبير ({human(s)})، المحرر يفتح حتى {human(EDIT_MAX)}")
+        if not is_text(f, s): raise ValueError("هذا ليس ملفاً نصياً (صورة أو فيديو أو ملف ثنائي)")
+        with open(f, encoding="utf-8", errors="replace", newline="") as fh: return {"path": f, "rel": fm_rel(f), "text": fh.read(), "m": os.path.getmtime(f)}
+    if op == "write":
+        f = fm_path(d.get("path"), "file"); txt = str(d.get("text", ""))
+        if PROTECT(f): raise ValueError("هذا الملف محمي من التعديل داخل اللوحة")
+        if len(txt.encode("utf-8")) > EDIT_MAX: raise ValueError("النص أكبر من الحد المسموح")
+        if d.get("m") and abs(os.path.getmtime(f) - float(d["m"])) > 0.001 and not d.get("force"):
+            return {"conflict": True}
+        tmp = f + ".panel-tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as fh: fh.write(txt)
+        try: shutil.copymode(f, tmp)
+        except OSError: pass
+        os.replace(tmp, f); return {"ok": True, "m": os.path.getmtime(f), "size": os.path.getsize(f)}
+    if op == "info":
+        f = fm_path(d.get("path"), "exists"); st = os.stat(f); total, n = st.st_size, 1
+        if os.path.isdir(f):
+            total = n = 0
+            for dp, dn, fn in os.walk(f):
+                for x in fn:
+                    try: total += os.lstat(os.path.join(dp, x)).st_size; n += 1
+                    except OSError: pass
+        import time
+        return {"rel": fm_rel(f), "path": f, "size": human(total), "count": n, "dir": os.path.isdir(f), "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))}
+    raise ValueError("عملية غير معروفة")
 
 class Missing(ValueError):
     def __init__(s, tool, msg): super().__init__(msg); s.tool = tool
@@ -304,11 +468,7 @@ def wake(on):
         except Exception: pass
 
 def safe_file(path):
-    root = shared_root()
-    if not root: raise ValueError("لا يوجد وصول لذاكرة الهاتف")
-    rp = os.path.realpath(str(path or ""))
-    if not rp.startswith(root + os.sep) or not os.path.isfile(rp): raise ValueError("الملف غير موجود أو خارج ذاكرة الهاتف")
-    return rp
+    return fm_path(path, "file")
 
 RE_DOMAIN = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
 def domain(p):
@@ -454,7 +614,8 @@ def tools_main(name, args):
         while os.path.exists(out): out = f"{src}-{i}.zip"; i += 1
         n = 0
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-            for dp, dn, fn in os.walk(src):
+            if os.path.isfile(src): z.write(src, os.path.basename(src)); n = 1
+            for dp, dn, fn in ([] if os.path.isfile(src) else os.walk(src)):
                 for f in fn:
                     p = os.path.join(dp, f); z.write(p, os.path.relpath(p, os.path.dirname(src))); n += 1
                     if n <= 50 or n % 200 == 0: print(f"  + {os.path.relpath(p, src)}")
@@ -512,8 +673,8 @@ def find_q(p):
     if not (1 <= len(q) <= 100) or "\n" in q: raise ValueError("اكتب كلمة للبحث")
     return q
 def zip_src(p):
-    d = safe_dir(p.get("path"))
-    if d == shared_root(): raise ValueError("ادخل مجلداً محدداً أولاً، لا يمكن ضغط الذاكرة كلها")
+    d = fm_path(p.get("path"), "exists")
+    if is_root(d): raise ValueError("ادخل مجلداً محدداً أولاً، لا يمكن ضغط الجذر كله")
     return d
 def arch_file(p):
     f = safe_file(p.get("file"))
@@ -544,8 +705,8 @@ ACTIONS = {
              lambda p: SELF + ["--tool", "speed"]),
  "dns":     ("hidden", "DNS", "", None, dns_cmd),
  "ssl":     ("hidden", "SSL", "", None, lambda p: SELF + ["--tool", "ssl", domain(p)]),
- "largest": ("hidden", "أكبر الملفات", "", None, lambda p: SELF + ["--tool", "largest", safe_dir(p.get("path"))]),
- "findf":   ("hidden", "بحث عن ملف", "", None, lambda p: SELF + ["--tool", "findf", safe_dir(p.get("path")), find_q(p)]),
+ "largest": ("hidden", "أكبر الملفات", "", None, lambda p: SELF + ["--tool", "largest", fm_path(p.get("path"), "dir")]),
+ "findf":   ("hidden", "بحث عن ملف", "", None, lambda p: SELF + ["--tool", "findf", fm_path(p.get("path"), "dir"), find_q(p)]),
  "zip":     ("hidden", "ضغط", "", None, lambda p: SELF + ["--tool", "zip", zip_src(p)]),
  "unzip":   ("hidden", "فك الضغط", "", None, lambda p: SELF + ["--tool", "unzip", arch_file(p)]),
  "share_setup": ("hidden", "تفعيل المشاركة", "", None, lambda p: SELF + ["--tool", "share_setup"]),
@@ -600,12 +761,21 @@ class H(BaseHTTPRequestHandler):
                     for k, v in ACTIONS.items() if v[0] != "hidden"]
             cb, cerr = custom_buttons(); cfg = cfg_load()
             root = shared_root(); dl = default_dl() or None
-            return self.send(200, dict(buttons=btns, scripts=files("scripts"), scraped=files("scraped")[:30], dir=SCRIPTS, sdir=SCRAPED, shell=ALLOW_SHELL,
+            return self.send(200, dict(buttons=btns, scripts=files("scripts"), scraped=files("scraped")[:30], dir=SCRIPTS, sdir=scrape_dir(), sdrel=fm_rel(scrape_dir()), shell=ALLOW_SHELL,
                                        tools={t: shutil.which(t) is not None for t in ("yt-dlp", "ffmpeg", "termux-notification")},
                                        custom=[dict(id=f"c:{i}", title=str(b["title"]), hint=str(b.get("hint", "")), confirm=bool(b.get("confirm"))) for i, b in enumerate(cb)],
                                        cerr=cerr, btns=BTNS, cfg={k: cfg.get(k) for k in ("q", "embed", "share_mode")},
                                        ai=dict(key=bool(ai_key()), env=bool(os.environ.get("GEMINI_API_KEY")), model=ai_model(), models=list(AI_MODELS)),
                                        dl=(dl if dl and os.path.isdir(dl) else root), dlrel=(rel(dl if dl and os.path.isdir(dl) else root) if root else None)))
+        if r == "/api/dirs" and d.get("any"):
+            try: d0 = fm_path(d.get("path") or SCRAPED, "dir")
+            except ValueError: d0 = HOME_R
+            subs, _ = file_entries(d0)
+            return self.send(200, {"path": d0, "rel": fm_rel(d0), "root": is_root(d0), "dirs": subs, "writable": os.access(d0, os.W_OK),
+                                   "roots": [{"n": n, "p": x} for n, x in roots()]})
+        if r == "/api/fm":
+            try: return self.send(200, fm_op(str(d.get("op", "")), d))
+            except (ValueError, OSError) as e: return self.send(400, {"error": str(e)})
         if r == "/api/dirs":
             root = shared_root()
             if not root: return self.send(200, {"noperm": True})
@@ -629,6 +799,10 @@ class H(BaseHTTPRequestHandler):
             try:
                 upd = {}
                 if "dest" in d: upd["dest"] = safe_dir(d["dest"])
+                if "sdest" in d:
+                    sd = fm_path(d["sdest"], "dir")
+                    if not os.access(sd, os.W_OK): raise ValueError("لا يمكن الحفظ في هذا المجلد")
+                    upd["sdest"] = sd
                 if d.get("q") in QUAL: upd["q"] = d["q"]
                 if "embed" in d: upd["embed"] = bool(d["embed"])
                 if d.get("share_mode") in ("video", "mp3"): upd["share_mode"] = d["share_mode"]
@@ -646,7 +820,7 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True, "path": BTNS})
         if r == "/api/mkdir":
             try:
-                parent = safe_dir(d.get("path")); name = str(d.get("name", "")).strip()
+                parent = fm_path(d.get("path"), "dir") if d.get("any") else safe_dir(d.get("path")); name = str(d.get("name", "")).strip()
                 if not RE_DIRNAME.match(name) or name in (".", "..") or name.startswith("."): raise ValueError("اسم مجلد غير صالح")
                 os.makedirs(os.path.join(parent, name), exist_ok=True)
                 return self.send(200, {"path": os.path.join(parent, name)})
@@ -815,6 +989,7 @@ def scraper_main(url, mode, what, pages, find, task="-"):
     summary = out.getvalue()
     print(summary[:20000] + ("\n… (البقية في الملف)" if len(summary) > 20000 else ""))
 
+    SCRAPED = scrape_dir()
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     name = re.sub(r"[^\w.-]", "_", start_host)[:40] + "-" + stamp
     with open(os.path.join(SCRAPED, name + ".json"), "w", encoding="utf-8") as f: json.dump(results, f, ensure_ascii=False, indent=2)
@@ -881,6 +1056,24 @@ details.help summary{cursor:pointer;color:var(--g);font-weight:600}details.help 
 details.help li{margin:3px 0}details.help code{background:#010409;border-radius:4px;padding:1px 5px;direction:ltr;display:inline-block}
 .ex span{display:inline-block;border:1px solid var(--g);color:var(--g);border-radius:14px;padding:3px 10px;margin:2px;font-size:12px;cursor:pointer;direction:ltr}
 .ai{border:1px solid #8957e5;border-radius:12px;padding:10px;margin-top:12px}.ai h4{color:#d2a8ff}
+.fmbar{position:sticky;top:52px;z-index:4;background:#1f2a1f;border:1px solid var(--g);border-radius:10px;padding:6px;margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.fmbar.cut{background:#2a2410;border-color:var(--y)}.fmbar b{flex:1 0 100%;font-size:13px;font-weight:500}
+.fmbar button{background:var(--c);color:var(--t);border:1px solid var(--l);border-radius:8px;padding:6px 9px;font-size:13px}
+.fmbar button.dg{color:var(--r);border-color:var(--r)}
+#fl>div{user-select:none;-webkit-user-select:none}#fl>div.sel{background:#1f3a24}
+#fl .ck2{width:20px;height:20px;border:2px solid var(--l);border-radius:5px;flex:0 0 auto;display:none}
+#fl.sm .ck2{display:block}#fl .sel .ck2{background:var(--g);border-color:var(--g)}
+#fl .ic{font-size:20px;flex:0 0 auto}
+.tb{display:flex;gap:4px;flex-wrap:wrap;margin-top:6px}.tb>*{flex:1 1 auto;width:auto}
+.tb button{background:var(--c);color:var(--t);border:1px solid var(--l);border-radius:8px;padding:7px 8px;font-size:13px}
+.tb button.on{background:var(--g);border-color:var(--g)}
+#ed{position:fixed;inset:0;background:var(--bg);z-index:10;display:flex;flex-direction:column}
+#ed .bar{border-bottom:1px solid var(--l)}#ed textarea{flex:1;border:0;border-radius:0;font:13px/1.5 monospace;resize:none;white-space:pre;overflow:auto;tab-size:4}
+#ed textarea.wr{white-space:pre-wrap}#ed .ft{display:flex;gap:6px;align-items:center;padding:6px 10px;border-top:1px solid var(--l);font-size:12px;color:var(--m)}
+#ed .ft input{flex:1;padding:6px;font-size:13px}#ed .ft button,#ed .bar button{padding:5px 9px;font-size:13px}
+#as{position:fixed;inset:0;background:#000a;z-index:9;display:flex;align-items:flex-end}
+#as .sheet button{display:block;width:100%;text-align:right;background:transparent;color:var(--t);border:0;border-bottom:1px solid var(--l);padding:13px 6px;font-size:15px}
+#as .sheet button.dg{color:var(--r)}
 .chips span{display:inline-block;border:1px solid var(--l);border-radius:14px;padding:3px 10px;margin:2px;font-size:12px}
 </style></head><body>
 <div class="top"><b>لوحة تيرمكس</b><a href="intent:#Intent;package=com.termux;end">الطرفية ↗</a></div>
@@ -949,14 +1142,27 @@ details.help li{margin:3px 0}details.help code{background:#010409;border-radius:
 </section>
 
 <section class="pane" id="p-files">
- <h4>ذاكرة الهاتف</h4>
+ <details class="help"><summary>❓ كيف أستخدم مدير الملفات؟</summary>
+  <ul><li><b>الأماكن:</b> «الذاكرة» = ملفات هاتفك (التنزيلات، الصور…)، «تيرمكس» = مجلد تيرمكس الخاص (فيه نتائج السحب وسكربتاتك).</li>
+  <li><b>اضغط على مجلد</b> لتدخله، و<b>على ملف</b> لتظهر خياراته: تعديل، فتح، مشاركة، تسمية، نسخ، حذف…</li>
+  <li><b>التحديد:</b> اضغط «☑ تحديد» أو اضغط مطولاً على أي عنصر، ثم اختر عدة عناصر وانسخها أو قصّها أو احذفها.</li>
+  <li><b>اللصق:</b> بعد النسخ أو القص ادخل المجلد الذي تريده واضغط «📋 الصق هنا» في الشريط الذي يظهر.</li>
+  <li><b>المحرر:</b> يفتح الملفات النصية (txt, json, py, sh, md, csv, html…) حتى 2MB. الحفظ: زر 💾 أو Ctrl+S.</li>
+  <li><b>اختصارات لوحة المفاتيح:</b> Ctrl+A تحديد الكل، Ctrl+C نسخ، Ctrl+X قص، Ctrl+V لصق، Delete حذف، F2 تسمية، Backspace للأعلى، Esc إلغاء.</li></ul>
+ </details>
+ <div class="chips" id="fr"></div>
  <div class="row"><div class="path" id="fp" style="flex:1"></div><button class="btn s" id="fup" onclick="fUp()">⬆ أعلى</button></div>
- <div class="grid">
-  <button class="b" onclick="go('largest',{path:FD.path})"><b>📊 أكبر الملفات</b><small>في هذا المجلد وما تحته</small></button>
-  <button class="b" onclick="if(confirm('ضغط المجلد «'+FD.rel+'» إلى ZIP؟'))go('zip',{path:FD.path},fLoad)"><b>🗜 ضغط المجلد</b><small>إلى ملف ZIP بجانبه</small></button>
+ <div class="tb">
+  <button id="fsel" onclick="selMode(!SM)">☑ تحديد</button><button onclick="fNew('mkdir')">＋📁 مجلد</button><button onclick="fNew('newfile')">＋📄 ملف</button><button onclick="fLoad()">🔄</button>
  </div>
- <div class="row"><input id="fq" placeholder="ابحث عن ملف بالاسم" style="direction:rtl" onkeydown="event.key=='Enter'&&go('findf',{path:FD.path,q:fq.value})"><button class="btn" onclick="go('findf',{path:FD.path,q:fq.value})">🔍 ابحث</button></div>
- <div class="fl" id="ff"></div>
+ <div class="tb"><select id="fso" onchange="localStorage.fso=this.value;fLoad()"><option value="name">ترتيب: الاسم</option><option value="date">ترتيب: الأحدث</option><option value="size">ترتيب: الحجم</option></select>
+  <label class="ck" style="flex:0 0 auto"><input type="checkbox" id="fhd" onchange="localStorage.fhd=this.checked?1:'';fLoad()">المخفية</label></div>
+ <div id="fsb" class="fmbar" hidden></div>
+ <div id="fcb" class="fmbar" hidden></div>
+ <div class="fl" id="fl"></div>
+ <h4>أدوات</h4>
+ <div class="row"><input id="fq" placeholder="ابحث عن ملف بالاسم هنا وتحته" style="direction:rtl" onkeydown="event.key=='Enter'&&go('findf',{path:FD.path,q:fq.value})"><button class="btn" onclick="go('findf',{path:FD.path,q:fq.value})">🔍</button></div>
+ <div class="grid"><button class="b" onclick="go('largest',{path:FD.path})"><b>📊 أكبر الملفات</b><small>في هذا المجلد وما تحته</small></button></div>
 </section>
 
 <section class="pane" id="p-scrape">
@@ -982,6 +1188,8 @@ details.help li{margin:3px 0}details.help code{background:#010409;border-radius:
  <div class="row"><select id="sm"><option value="page">صفحة واحدة</option><option value="site">الموقع كله (يتبع الروابط)</option></select>
  <select id="sw"><option value="all">كل شيء</option><option value="text">النص</option><option value="headings">العناوين</option><option value="links">الروابط</option><option value="images">الصور</option><option value="emails">الإيميلات والأرقام</option><option value="tables">الجداول</option></select></div>
  <div class="row"><input id="sp" type="number" min="1" placeholder="عدد الصفحات: 30"><input id="sf" placeholder="ابحث عن كلمة (اختياري)" style="direction:rtl"></div>
+ <div class="note">مكان حفظ النتائج:</div>
+ <div class="dest"><span id="sdd"></span><button class="btn s" onclick="openPick('scrape')">📁 تغيير</button></div>
  <div class="row"><select id="sa"><option value="-">بعد السحب: لا شيء</option><option value="summary">بعد السحب: 🤖 لخّص تلقائياً</option><option value="points">بعد السحب: 🤖 أهم النقاط</option><option value="data">بعد السحب: 🤖 بيانات منظمة</option></select></div>
  <div class="row"><button class="btn" onclick="go('scrape',{url:su.value.trim(),mode:sm.value,what:sw.value,pages:sp.value,find:sf.value,ai:sa.value},load)">اسحب</button></div>
  <h4>النتائج السابقة</h4>
@@ -1026,13 +1234,17 @@ details.help li{margin:3px 0}details.help code{background:#010409;border-radius:
 </section>
 
 <div id="pk" hidden onclick="if(event.target==this)this.hidden=true"><div class="sheet">
- <div class="row"><b style="flex:1">اختر مجلد الحفظ</b><button class="btn s" onclick="pk.hidden=true">✕</button></div>
+ <div class="row"><b style="flex:1" id="pkh">اختر مجلد الحفظ</b><button class="btn s" onclick="pk.hidden=true">✕</button></div>
  <div id="pkp"></div>
  <div class="chips" id="pkc"></div>
  <div id="pkl"></div>
  <div class="row"><button class="btn s" id="pku" onclick="pickUp()">⬆ أعلى</button><button class="btn s" onclick="mk()">＋ مجلد جديد</button><button class="btn" onclick="choose()">✔ احفظ هنا</button></div>
 </div></div>
 
+<div id="as" hidden onclick="if(event.target==this)this.hidden=true"><div class="sheet"><div class="path" id="ast"></div><div id="asl"></div></div></div>
+<div id="ed" hidden><div class="bar"><span id="edn"></span><button class="btn" onclick="edSave()">💾 حفظ</button><button class="btn s" onclick="edClose()">✕</button></div>
+ <textarea id="edt" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+ <div class="ft"><span id="edi"></span><input id="edq" placeholder="بحث في الملف" onkeydown="event.key=='Enter'&&edFind()"><button class="btn s" onclick="edFind()">التالي</button><button class="btn s" id="edw" onclick="edt.classList.toggle('wr');this.classList.toggle('on')">↩ التفاف</button></div></div>
 <div id="out"><div class="bar"><span id="st">جاهز</span>
 <button class="btn s" onclick="stopJob()">إيقاف</button><button class="btn s" onclick="navigator.clipboard.writeText(o.textContent)">نسخ</button><button class="btn s" onclick="o.textContent=''">مسح</button></div><pre id="o"></pre></div>
 <script>
@@ -1053,7 +1265,7 @@ function tab(n){if(!TABS.includes(n))n=TABS[0];localStorage.tab=n;
  if(n=='files'&&M)fLoad();if(n=='dl'&&M)dlList();}
 document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>tab(b.dataset.t));
 let sx=null,sy=0;
-document.addEventListener('touchstart',e=>{const t=e.target;if(t.closest('#out,#pk,#tabs,input,select,textarea'))return sx=null;sx=e.touches[0].clientX;sy=e.touches[0].clientY},{passive:true});
+document.addEventListener('touchstart',e=>{const t=e.target;if(t.closest('#out,#pk,#tabs,#ed,#as,#fl,input,select,textarea'))return sx=null;sx=e.touches[0].clientX;sy=e.touches[0].clientY},{passive:true});
 document.addEventListener('touchend',e=>{if(sx==null)return;const dx=e.changedTouches[0].clientX-sx,dy=e.changedTouches[0].clientY-sy;sx=null;
  if(Math.abs(dx)<70||Math.abs(dy)>Math.abs(dx)*0.6)return;const i=TABS.indexOf(localStorage.tab);tab(TABS[Math.max(0,Math.min(TABS.length-1,i+(dx>0?1:-1)))]);},{passive:true});
 // ---------- تحميل البيانات ----------
@@ -1069,7 +1281,7 @@ async function load(){M=await (await api("/api/meta")).json();
  $('ars').innerHTML=src.map(f=>`<option>${esc(f)}</option>`).join('')||'<option value="">اسحب صفحة أولاً</option>';
  $('aik').innerHTML=M.ai.key?(M.ai.env?'<span class="yes">✔ من متغير البيئة</span>':'<span class="yes">✔ محفوظ</span> <button class="btn s" onclick="delKey()">حذف</button>'):'<span class="no">غير محفوظ</span>';
  $('aikrow').hidden=M.ai.key;$('amod').innerHTML=M.ai.models.map(m=>`<option ${m==M.ai.model?'selected':''}>${m}</option>`).join('');
- $('sd').textContent=M.dir;$('shbox').hidden=!M.shell;hist();
+ $('sd').textContent=M.dir;$('sdd').textContent=M.sdrel;$('shbox').hidden=!M.shell;hist();
  toolRow('t-yt','yt-dlp',M.tools['yt-dlp']);toolRow('t-ff','ffmpeg',M.tools.ffmpeg);
  $('ntf').innerHTML=M.tools['termux-notification']?'<span class="yes">✔ الإشعارات تعمل</span>':'<span class="no">الإشعارات غير مفعلة: ثبّت تطبيق Termux:API ثم <a href="#" onclick="install(\'termux-api\');return false" style="color:var(--g)">termux-api</a></span>';
  if(M.cfg.q)$('yq').value=M.cfg.q;if(M.cfg.embed!=null)$('yem').checked=M.cfg.embed;if(M.cfg.share_mode)$('sh').value=M.cfg.share_mode;
@@ -1097,14 +1309,98 @@ function bindOps(el,refresh){el.onclick=async e=>{const d=e.target.closest('[dat
  const r=await (await api("/api/fileop",{file:f,op})).json();if(r.error)return say('\n⚠ '+r.error+'\n','er');
  st.textContent=op=='delete'?'حُذف '+n:op=='share'?'اختر التطبيق للمشاركة':'يُفتح '+n;if(op=='delete')refresh();};}
 async function noPerm(el){el.innerHTML=`<div class="empty">لا يوجد وصول لذاكرة الهاتف بعد.<br><br><button class="btn" onclick="go('storage',{},load)">السماح بالوصول للذاكرة</button></div>`;}
-async function fLoad(){const r=await (await api("/api/dirs",{path:localStorage.fdir||'',files:true})).json();const el=$('ff');
- if(r.noperm){FD=null;return noPerm(el);}FD=r;localStorage.fdir=r.path;$('fp').textContent=r.rel;$('fup').disabled=r.root;el.innerHTML=rows(r,true);bindOps(el,fLoad);}
-function fUp(){if(FD&&!FD.root){localStorage.fdir=FD.path.replace(/\/[^\/]+$/,'');fLoad();}}
+// ---------- مدير الملفات ----------
+let SM=false,SEL=new Set(),CB=JSON.parse(localStorage.cb||'null'),ED=null;
+const fm=async b=>{const r=await api("/api/fm",b);const j=await r.json();if(!r.ok)throw new Error(j.error||'خطأ');return j;};
+const base=p=>p.split('/').pop(),dirn=p=>p.replace(/\/[^\/]+$/,'');
+const TXT=/\.(txt|md|json|csv|py|sh|js|ts|html?|css|xml|ya?ml|ini|conf|cfg|log|srt|vtt|toml|env|php|java|c|cpp|h|go|rs|rb|lua|sql|bashrc|profile)$/i;
+function icon(x){if(x.dir)return '📁';const n=x.n.toLowerCase();if(x.a)return '📦';if(/\.(mp4|mkv|webm|avi|mov)$/.test(n))return '🎬';if(/\.(mp3|m4a|opus|ogg|wav|flac)$/.test(n))return '🎵';
+ if(/\.(jpe?g|png|gif|webp|bmp|heic)$/.test(n))return '🖼';if(/\.pdf$/.test(n))return '📕';if(/\.apk$/.test(n))return '🤖';if(TXT.test(n))return '📝';return '📄';}
+async function fLoad(){let r;try{r=await fm({op:'list',path:localStorage.fdir||'',sort:localStorage.fso||'name',hidden:!!localStorage.fhd});}
+ catch(e){localStorage.fdir='';say('\n⚠ '+e.message+'\n','er');try{r=await fm({op:'list',path:'',sort:'name'});}catch(e2){return;}}
+ FD=r;localStorage.fdir=r.path;$('fp').textContent=r.rel+(r.writable?'':'  (للقراءة فقط)');$('fup').disabled=r.root;
+ $('fso').value=localStorage.fso||'name';$('fhd').checked=!!localStorage.fhd;
+ const sc=[...r.roots.map(x=>({n:(x.n=='الذاكرة'?'📱 ':'🐚 ')+x.n,p:x.p}))];const sh=r.roots.find(x=>x.n=='الذاكرة'),hm=r.roots.find(x=>x.n=='تيرمكس');
+ if(sh)sc.push({n:'⬇ Download',p:sh.p+'/Download'});if(M&&M.sdir)sc.push({n:'🕸 نتائج السحب',p:M.sdir});if(M&&M.dir)sc.push({n:'📜 سكربتاتي',p:M.dir});
+ $('fr').innerHTML=sc.map(x=>`<span data-p="${esc(x.p)}" style="cursor:pointer${x.p==r.path?';border-color:var(--g);color:var(--g)':''}">${esc(x.n)}</span>`).join('')+(r.noperm?` <span style="border-color:var(--y);color:var(--y);cursor:pointer" onclick="go('storage',{},load)">⚠ اسمح بالوصول لذاكرة الهاتف</span>`:'');
+ $('fr').querySelectorAll('[data-p]').forEach(el=>el.onclick=()=>{localStorage.fdir=el.dataset.p;selMode(false);fLoad();});
+ const all=[...r.dirs.map(x=>({...x,dir:true})),...r.files];
+ SEL=new Set([...SEL].filter(p=>all.some(x=>r.path+'/'+x.n==p)));
+ $('fl').innerHTML=all.map(x=>{const pth=r.path+'/'+x.n;return `<div class="${x.dir?'d':''} ${SEL.has(pth)?'sel':''}" data-p="${esc(pth)}" data-dir="${x.dir?1:''}" data-a="${x.a?1:''}">
+  <span class="ck2"></span><span class="ic">${icon(x)}</span><div class="n"><b>${esc(x.n)}</b><small>${x.dir?'مجلد':hs(x.s)} · منذ ${ago(x.m)}</small></div>${x.dir?'<span>›</span>':''}</div>`}).join('')||'<div class="empty">المجلد فارغ</div>';
+ bars();}
+function fUp(){if(FD&&!FD.root){localStorage.fdir=dirn(FD.path);fLoad();}}
+function selMode(on){SM=on;if(!on)SEL.clear();$('fl').classList.toggle('sm',on);$('fsel').classList.toggle('on',on);
+ document.querySelectorAll('#fl>div[data-p]').forEach(d=>d.classList.toggle('sel',SEL.has(d.dataset.p)));bars();}
+function toggle(p){SEL.has(p)?SEL.delete(p):SEL.add(p);const d=[...document.querySelectorAll('#fl>div[data-p]')].find(x=>x.dataset.p==p);if(d)d.classList.toggle('sel',SEL.has(p));if(!SEL.size&&SM)return selMode(false);bars();}
+function bars(){const sb=$('fsb'),cb=$('fcb'),n=SEL.size;
+ sb.hidden=!SM;if(SM)sb.innerHTML=`<b>☑ ${n} محدد</b><button onclick="selAll()">الكل</button><button onclick="clip('copy')" ${n?'':'disabled'}>📄 نسخ</button><button onclick="clip('move')" ${n?'':'disabled'}>✂ قص</button>
+  <button class="dg" onclick="fDel([...SEL])" ${n?'':'disabled'}>🗑 حذف</button>${n==1?`<button onclick="fRen([...SEL][0])">✏ تسمية</button><button onclick="fZip([...SEL][0])">🗜 ضغط</button><button onclick="fInfo([...SEL][0])">ℹ</button>`:''}<button onclick="selMode(false)">✕</button>`;
+ cb.hidden=!CB;if(CB){cb.classList.toggle('cut',CB.op=='move');cb.innerHTML=`<b>📋 ${CB.items.length} عنصر جاهز ${CB.op=='move'?'للنقل (قص)':'للنسخ'}: ${esc(CB.items.slice(0,3).map(base).join('، '))}${CB.items.length>3?'…':''}</b>
+  <button onclick="paste()" style="border-color:var(--g);color:var(--g)">📋 الصق هنا</button><button onclick="CB=null;localStorage.cb='null';bars()">إلغاء</button>`;}}
+function selAll(){const ps=[...document.querySelectorAll('#fl>div[data-p]')].map(d=>d.dataset.p);ps.every(p=>SEL.has(p))?SEL.clear():ps.forEach(p=>SEL.add(p));selMode(true);}
+function clip(op,items){CB={op,items:items||[...SEL]};localStorage.cb=JSON.stringify(CB);st.textContent=(op=='move'?'قُصّ ':'نُسخ ')+CB.items.length+' عنصر. ادخل المجلد المطلوب واضغط «الصق هنا»';selMode(false);}
+async function paste(){if(!CB||!FD)return;st.textContent='يلصق…';try{const r=await fm({op:CB.op,items:CB.items,dest:FD.path});
+ st.textContent=`✔ ${CB.op=='move'?'نُقل':'نُسخ'} ${r.done} عنصر`;if(r.errors.length)say('\n⚠ '+r.errors.join('\n')+'\n','er');if(CB.op=='move'){CB=null;localStorage.cb='null';}}catch(e){say('\n⚠ '+e.message+'\n','er');}fLoad();}
+async function fDel(items){if(!items.length)return;if(!confirm(items.length==1?`حذف «${base(items[0])}» نهائياً؟`:`حذف ${items.length} عناصر نهائياً؟ لا يمكن التراجع.`))return;
+ try{const r=await fm({op:'delete',items});st.textContent=`🗑 حُذف ${r.done}`;if(r.errors.length)say('\n⚠ '+r.errors.join('\n')+'\n','er');}catch(e){say('\n⚠ '+e.message+'\n','er');}selMode(false);fLoad();}
+async function fRen(p){const n=prompt('الاسم الجديد:',base(p));if(!n||n==base(p))return;try{await fm({op:'rename',path:p,name:n});st.textContent='✔ تمت إعادة التسمية';}catch(e){alert(e.message);}selMode(false);fLoad();}
+async function fNew(op){if(!FD)return;const n=prompt(op=='mkdir'?'اسم المجلد الجديد:':'اسم الملف الجديد (مثال: ملاحظات.txt):');if(!n)return;
+ try{const r=await fm({op,path:FD.path,name:n});await fLoad();if(op=='newfile')edOpen(r.path);}catch(e){alert(e.message);}}
+function fZip(p){selMode(false);go('zip',{path:p},fLoad);}
+async function fInfo(p){try{const r=await fm({op:'info',path:p});alert(`${r.rel}\n\nالحجم: ${r.size}${r.dir?`\nعدد الملفات: ${r.count}`:''}\nآخر تعديل: ${r.mtime}`);}catch(e){alert(e.message);}}
+async function fOp(p,op){const r=await (await api("/api/fileop",{file:p,op})).json();if(r.error)return say('\n⚠ '+r.error+'\n','er');st.textContent=op=='share'?'اختر التطبيق للمشاركة':'يُفتح '+base(p);}
+function sheet(p,isDir,isArc){$('ast').textContent=base(p);const txt=!isDir;const A=[];
+ if(isDir)A.push(['📂 افتح',()=>{localStorage.fdir=p;fLoad();}]);
+ if(txt)A.push(['📝 افتح في المحرر',()=>edOpen(p)]);
+ if(!isDir)A.push(['▶ افتح بتطبيق',()=>fOp(p,'open')],['↗ مشاركة',()=>fOp(p,'share')]);
+ if(isArc)A.push(['📦 فك الضغط هنا',()=>go('unzip',{file:p},fLoad)]);
+ A.push(['📄 نسخ',()=>clip('copy',[p])],['✂ قص (نقل)',()=>clip('move',[p])],['✏ إعادة تسمية',()=>fRen(p)],['🗜 ضغط ZIP',()=>fZip(p)],['☑ تحديد',()=>{SEL.add(p);selMode(true);}],
+  ['🔗 نسخ المسار',()=>{navigator.clipboard.writeText(p);st.textContent='نُسخ المسار';}],['ℹ معلومات',()=>fInfo(p)],['🗑 حذف',()=>fDel([p]),'dg']);
+ $('asl').innerHTML='';A.forEach(([t,f,c])=>{const b=document.createElement('button');b.textContent=t;if(c)b.className=c;b.onclick=()=>{$('as').hidden=true;f();};$('asl').append(b);});$('as').hidden=false;}
+// نقر / ضغط مطول
+let lpT=null,lpDone=false;
+$('fl').addEventListener('pointerdown',e=>{const d=e.target.closest('[data-p]');if(!d)return;lpDone=false;lpT=setTimeout(()=>{lpDone=true;if(!SM)selMode(true);toggle(d.dataset.p);navigator.vibrate&&navigator.vibrate(30);},500);});
+['pointerup','pointerleave','pointercancel'].forEach(ev=>$('fl').addEventListener(ev,()=>clearTimeout(lpT)));
+$('fl').addEventListener('scroll',()=>clearTimeout(lpT),true);document.addEventListener('scroll',()=>clearTimeout(lpT),{passive:true});
+$('fl').addEventListener('contextmenu',e=>e.preventDefault());
+$('fl').addEventListener('click',e=>{const d=e.target.closest('[data-p]');if(!d||lpDone)return;const p=d.dataset.p;
+ if(SM)return toggle(p);if(d.dataset.dir){localStorage.fdir=p;return fLoad();}sheet(p,false,!!d.dataset.a);});
+// ---------- المحرر ----------
+const edt=$('edt');
+async function edOpen(p){try{const r=await fm({op:'read',path:p});ED={path:r.path,m:r.m,orig:r.text};edt.value=r.text;$('edn').textContent=base(r.path);$('ed').hidden=false;edInfo();edt.focus();edt.setSelectionRange(0,0);edt.scrollTop=0;}
+ catch(e){say('\n⚠ '+e.message+'\n','er');st.textContent=e.message;}}
+function edDirty(){return ED&&edt.value!==ED.orig;}
+function edInfo(){if(!ED)return;$('edn').textContent=(edDirty()?'● ':'')+base(ED.path);$('edi').textContent=`${edt.value.split('\n').length} سطر · ${edt.value.length} حرف`;}
+edt.addEventListener('input',edInfo);
+edt.addEventListener('keydown',e=>{if(e.key=='Tab'){e.preventDefault();edt.setRangeText('    ',edt.selectionStart,edt.selectionEnd,'end');edInfo();}});
+async function edSave(force){if(!ED)return;try{const r=await fm({op:'write',path:ED.path,text:edt.value,m:ED.m,force:!!force});
+ if(r.conflict){if(confirm('تغيّر الملف من مكان آخر بعد فتحه. احفظ نسختك فوقه؟'))return edSave(true);return;}
+ ED.m=r.m;ED.orig=edt.value;edInfo();st.textContent='💾 حُفظ '+base(ED.path)+' ('+hs(r.size)+')';}catch(e){alert(e.message);}}
+function edClose(){if(edDirty()&&!confirm('توجد تغييرات غير محفوظة. إغلاق بدون حفظ؟'))return;$('ed').hidden=true;ED=null;if(localStorage.tab=='files')fLoad();}
+function edFind(){const q=$('edq').value;if(!q)return;const v=edt.value.toLowerCase(),ql=q.toLowerCase();let i=v.indexOf(ql,edt.selectionEnd);if(i<0)i=v.indexOf(ql);
+ if(i<0){st.textContent='لا يوجد «'+q+'»';return;}edt.focus();edt.setSelectionRange(i,i+q.length);const ln=edt.value.slice(0,i).split('\n').length;edt.scrollTop=Math.max(0,(ln-5)*19.5);}
+window.addEventListener('beforeunload',e=>{if(edDirty()){e.preventDefault();e.returnValue='';}});
+// ---------- اختصارات ----------
+document.addEventListener('keydown',e=>{const k=e.key.toLowerCase(),c=e.ctrlKey||e.metaKey;
+ if(!$('ed').hidden){if(c&&k=='s'){e.preventDefault();edSave();}else if(k=='escape')edClose();else if(c&&k=='f'){e.preventDefault();$('edq').focus();}return;}
+ if(e.key=='Escape'){$('as').hidden=true;pk.hidden=true;if(SM)selMode(false);return;}
+ if(localStorage.tab!='files'||e.target.closest('input,textarea,select'))return;
+ if(c&&k=='a'){e.preventDefault();selAll();}else if(c&&k=='c'&&SEL.size)clip('copy');else if(c&&k=='x'&&SEL.size)clip('move');else if(c&&k=='v'&&CB)paste();
+ else if(e.key=='Delete'&&SEL.size)fDel([...SEL]);else if(e.key=='F2'&&SEL.size==1)fRen([...SEL][0]);else if(e.key=='Backspace'){e.preventDefault();fUp();}});
 async function dlList(){const el=$('dlf');if(!localStorage.dest)return el.innerHTML='<div class="empty">اختر مجلد الحفظ أولاً</div>';
  const r=await (await api("/api/dirs",{path:localStorage.dest,files:true})).json();if(r.noperm)return noPerm(el);el.innerHTML=rows(r,false);bindOps(el,dlList);}
 // ---------- منتقي المجلدات ----------
-async function openPick(){pk.hidden=false;await pick(localStorage.dest||'');}
-async function pick(path){const r=await (await api("/api/dirs",{path})).json();
+let PKM='dl';
+async function openPick(m){PKM=m||'dl';$('pkh').textContent=PKM=='scrape'?'اختر مجلد حفظ نتائج السحب':'اختر مجلد الحفظ';pk.hidden=false;await pick(PKM=='scrape'?(M&&M.sdir)||'':localStorage.dest||'');}
+async function pick(path){const r=await (await api("/api/dirs",{path,any:PKM=='scrape'})).json();
+ if(PKM=='scrape'){PK=r;$('pkp').textContent=r.rel+(r.writable?'':'  (للقراءة فقط)');$('pku').disabled=r.root;
+  const sc=[...r.roots.map(x=>({n:x.n,p:x.p})),{n:'panel-scraped (الافتراضي)',p:r.roots.find(x=>x.n=='تيرمكس').p+'/panel-scraped'}];const sh=r.roots.find(x=>x.n=='الذاكرة');
+  if(sh)sc.push({n:'Download',p:sh.p+'/Download'},{n:'Documents',p:sh.p+'/Documents'});
+  $('pkc').innerHTML=sc.map(x=>`<span data-a="${esc(x.p)}">${esc(x.n)}</span>`).join('');
+  $('pkl').innerHTML=r.dirs.map(d=>`<div data-d="${esc(d)}">📁 ${esc(d)}</div>`).join('')||'<div style="color:var(--m)">لا توجد مجلدات فرعية هنا</div>';
+  document.querySelectorAll('#pkl [data-d]').forEach(el=>el.onclick=()=>pick(r.path+'/'+el.dataset.d));
+  document.querySelectorAll('#pkc [data-a]').forEach(el=>el.onclick=()=>pick(el.dataset.a));return;}
  if(r.noperm){PK=null;$('pkp').textContent='';$('pkc').innerHTML='';
   $('pkl').innerHTML=`<div>لا يوجد وصول لذاكرة الهاتف بعد.<br><br><button class="btn" onclick="pk.hidden=true;go('storage',{},load)">السماح بالوصول للذاكرة</button><br><small style="color:var(--m)">وافق على طلب أندرويد ثم افتح المنتقي مجدداً.</small></div>`;return;}
  PK=r;$('pkp').textContent=r.rel+(r.writable?'':'  (للقراءة فقط)');$('pku').disabled=r.root;
@@ -1114,8 +1410,9 @@ async function pick(path){const r=await (await api("/api/dirs",{path})).json();
  document.querySelectorAll('#pkl [data-d],#pkc [data-d]').forEach(el=>el.onclick=()=>pick(r.path+'/'+el.dataset.d));}
 function pickUp(){if(PK&&!PK.root)pick(PK.path.replace(/\/[^\/]+$/,''));}
 async function mk(){if(!PK)return;const n=prompt('اسم المجلد الجديد:');if(!n)return;
- const r=await (await api("/api/mkdir",{path:PK.path,name:n})).json();if(r.error)return alert(r.error);pick(r.path);}
-function choose(){if(!PK)return;if(!PK.writable)return alert('لا يمكن الحفظ في هذا المجلد');localStorage.dest=PK.path;localStorage.destRel=PK.rel;saveCfg({dest:PK.path});showDest();pk.hidden=true;st.textContent='سيُحفظ في: '+PK.rel;dlList();}
+ const r=await (await api("/api/mkdir",{path:PK.path,name:n,any:PKM=='scrape'})).json();if(r.error)return alert(r.error);pick(r.path);}
+async function choose(){if(!PK)return;if(!PK.writable)return alert('لا يمكن الحفظ في هذا المجلد');
+ if(PKM=='scrape'){const r=await (await api("/api/config",{sdest:PK.path})).json();if(r.error)return alert(r.error);pk.hidden=true;st.textContent='نتائج السحب ستُحفظ في: '+PK.rel;return load();}localStorage.dest=PK.path;localStorage.destRel=PK.rel;saveCfg({dest:PK.path});showDest();pk.hidden=true;st.textContent='سيُحفظ في: '+PK.rel;dlList();}
 // ---------- التشغيل ----------
 async function go(id,p,after){
  if(job){st.textContent="يوجد أمر يعمل، أوقفه أولاً";return;}
