@@ -699,6 +699,21 @@ def code_key_save(k):
 
 def code_path(lang): return os.path.join(CODE_DIR, "task.sh" if lang == "bash" else "task.py")
 
+def notrack(prompt, key):
+    from urllib.request import Request, urlopen
+    from urllib.error import HTTPError, URLError
+    base = os.environ.get("NOTRACK_BASE", "https://api.notrack.ai/v1")
+    body = json.dumps({"model": "notrack-uncensored", "messages": [{"role": "user", "content": prompt}]}).encode()
+    try:
+        r = urlopen(Request(base + "/chat/completions", data=body, headers={"Content-Type": "application/json", "Authorization": "Bearer " + key, "User-Agent": "termux-panel"}), timeout=180)
+        return json.load(r)["choices"][0]["message"]["content"].strip()
+    except HTTPError as e:
+        raise RuntimeError(f"خطأ {e.code} من NoTrack: " + e.read().decode(errors="replace")[:300])
+    except URLError as e:
+        raise RuntimeError(f"تعذر الاتصال بـ NoTrack: {e.reason}")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        raise RuntimeError("رد غير متوقع من NoTrack")
+
 def code_generate(d):
     if not code_key(): raise ValueError("احفظ مفتاح البرمجة أولاً")
     lang = "bash" if d.get("lang") == "bash" else "python"
@@ -708,7 +723,8 @@ def code_generate(d):
          "أرجع الكود فقط بدون شرح. لا تستخدم input() ولا أي إدخال تفاعلي.\nالطلب: " + req)
     if d.get("code"): q += "\n\nالكود الحالي:\n" + str(d["code"])[:30000]
     if d.get("output"): q += "\n\nنتيجة تشغيله (أصلح المشكلة):\n" + str(d["output"])[-6000:]
-    text = gemini(q, ai_model(), code_key())
+    key = code_key()
+    text = notrack(q, key) if key.startswith("sk-") else gemini(q, ai_model(), key)
     fence = chr(96) * 3
     m = re.search(fence + r"[\w+-]*\n(.*?)" + fence, text, re.S)
     return (m.group(1) if m else text).strip() + "\n"
@@ -1274,13 +1290,13 @@ details.help li{margin:3px 0}details.help code{background:#010409;border-radius:
 
 <section class="pane" id="p-code">
  <h4>🤖 مساعد البرمجة</h4>
- <div class="row"><input id="ck" type="password" autocomplete="off" placeholder="مفتاح Gemini الخاص بالبرمجة"><button class="btn" onclick="ckSave()">احفظ</button></div>
+ <div class="row"><input id="ck" type="password" autocomplete="off" placeholder="مفتاح NoTrack أو Gemini"><button class="btn" onclick="ckSave()">احفظ</button></div>
  <div class="note" id="cks"></div>
  <textarea id="cq" rows="3" style="width:100%" placeholder="اكتب ما تريد برمجته"></textarea>
  <div class="row"><select id="cl" dir="ltr"><option value="python">Python</option><option value="bash">Bash</option></select><button class="btn" id="cg" onclick="cGen(false)">أرسل</button></div>
  <textarea id="cc" rows="12" dir="ltr" spellcheck="false" autocapitalize="off" style="width:100%;font-family:monospace"></textarea>
  <div class="row"><button class="btn" onclick="cRun()">▶ تشغيل</button><button class="btn s" onclick="cGen(true)">🔁 أصلح حسب النتيجة</button></div>
- <div class="note">اقرأ الكود قبل تشغيله. عند الإرسال يصل طلبك والكود والنتيجة إلى Google.</div>
+ <div class="note">اقرأ الكود قبل تشغيله. عند الإرسال يصل طلبك والكود والنتيجة إلى مزود المفتاح.</div>
 </section>
 <section class="pane" id="p-more">
  <h4>⭐ أزراري</h4>
@@ -1480,7 +1496,7 @@ async function ckSave(){const r=await (await api("/api/codekey",{key:$('ck').val
 async function cGen(fix){if(fix&&!cLast){$('cks').textContent='شغّل الكود أولاً';return;}
  $('cg').disabled=true;st.textContent='الذكاء الاصطناعي يكتب…';
  try{const r=await (await api("/api/code",{prompt:$('cq').value,lang:$('cl').value,code:fix?$('cc').value:'',output:fix?cLast:''})).json();
-  if(r.error)say(' ⚠ '+r.error,'er');else{$('cc').value=r.code;cLast='';}}
+  if(r.error){say(' ⚠ '+r.error,'er');$('cks').textContent=r.error;}else{$('cc').value=r.code;cLast='';}}
  finally{$('cg').disabled=false;st.textContent='جاهز';}}
 function cRun(){if(job||!confirm('تشغيل هذا الكود داخل Termux؟'))return;const n=o.textContent.length;
  go('code',{code:$('cc').value,lang:$('cl').value},()=>{cLast=o.textContent.slice(n);});}
