@@ -276,7 +276,7 @@ def is_text(path, size):
     try: b.decode("utf-8"); return True
     except UnicodeDecodeError as e: return e.start > 4090   # حرف مقطوع في نهاية العينة
 EDIT_MAX = 2_000_000
-PROTECT = lambda rp: rp in (os.path.realpath(__file__), os.path.realpath(SECRET), os.path.realpath(CFG))
+PROTECT = lambda rp: rp in (os.path.realpath(__file__), os.path.realpath(SECRET), os.path.realpath(CODE_SECRET), os.path.realpath(CFG))
 
 def fm_list(d0, hidden=False, sort="name"):
     dirs, fl = [], []
@@ -682,6 +682,46 @@ def arch_file(p):
     return f
 
 # كل زر: (القسم، العنوان، الشرح، الأداة المطلوبة، دالة بناء الأمر)
+CODE_SECRET = os.path.join(HOME, ".config", "termux-panel-code-key.json")
+CODE_DIR = os.path.join(HOME, "panel-code")
+
+def code_key():
+    try:
+        with open(CODE_SECRET, encoding="utf-8") as f: return str(json.load(f).get("key", ""))
+    except (OSError, ValueError): return ""
+
+def code_key_save(k):
+    os.makedirs(os.path.dirname(CODE_SECRET), exist_ok=True)
+    if os.path.exists(CODE_SECRET): os.remove(CODE_SECRET)
+    if k:
+        fd = os.open(CODE_SECRET, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f: json.dump({"key": k}, f)
+
+def code_path(lang): return os.path.join(CODE_DIR, "task.sh" if lang == "bash" else "task.py")
+
+def code_generate(d):
+    if not code_key(): raise ValueError("احفظ مفتاح البرمجة أولاً")
+    lang = "bash" if d.get("lang") == "bash" else "python"
+    req = str(d.get("prompt", "")).strip()
+    if not req: raise ValueError("اكتب طلبك أولاً")
+    q = (f"أنت مساعد برمجة داخل Termux على أندرويد. اكتب سكربت {lang} كاملاً ينفذ الطلب. "
+         "أرجع الكود فقط بدون شرح. لا تستخدم input() ولا أي إدخال تفاعلي.\nالطلب: " + req)
+    if d.get("code"): q += "\n\nالكود الحالي:\n" + str(d["code"])[:30000]
+    if d.get("output"): q += "\n\nنتيجة تشغيله (أصلح المشكلة):\n" + str(d["output"])[-6000:]
+    text = gemini(q, ai_model(), code_key())
+    fence = chr(96) * 3
+    m = re.search(fence + r"[\w+-]*\n(.*?)" + fence, text, re.S)
+    return (m.group(1) if m else text).strip() + "\n"
+
+def code_run(p):
+    lang = "bash" if p.get("lang") == "bash" else "python"
+    text = str(p.get("code", ""))
+    if not text.strip(): raise ValueError("لا يوجد كود للتشغيل")
+    os.makedirs(CODE_DIR, exist_ok=True)
+    path = code_path(lang)
+    with open(path, "w", encoding="utf-8") as f: f.write(text)
+    return ["bash", path] if lang == "bash" else [sys.executable, path]
+
 ACTIONS = {
  "info":    ("device", "معلومات الجهاز", "النظام والمساحة والذاكرة", None,
              lambda p: sh("uname -sr; echo; df -h $HOME | tail -1; free -h 2>/dev/null | head -2")),
@@ -713,6 +753,7 @@ ACTIONS = {
  "install": ("hidden", "تثبيت", "", None,
              lambda p: ["pkg", "install", "-y", (lambda v: v if RE_PKG.match(v) else (_ for _ in ()).throw(ValueError("اسم حزمة غير صالح")))(str(p.get("pkg", "")))]),
  "scrape":  ("hidden", "سحب", "", None, scrape_cmd),
+ "code":    ("hidden", "مساعد البرمجة", "", None, code_run),
  "ai":      ("hidden", "تلخيص بالذكاء الاصطناعي", "", None, ai_cmd),
  "yt":      ("hidden", "تحميل", "", None, ytdlp_cmd),
  "ytinstall": ("hidden", "تثبيت yt-dlp", "", None, lambda p: [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"]),
@@ -809,6 +850,15 @@ class H(BaseHTTPRequestHandler):
                 if d.get("model") in AI_MODELS: upd["model"] = d["model"]
                 cfg_save(upd); return self.send(200, {"ok": True})
             except (ValueError, OSError) as e: return self.send(400, {"error": str(e)})
+        if r == "/api/codekey":
+            k = str(d.get("key", "")).strip()
+            if k and not re.match(r"^[A-Za-z0-9_.\-]{20,300}$", k): return self.send(400, {"error": "شكل المفتاح غير صحيح"})
+            try: code_key_save(k); return self.send(200, {"ok": True})
+            except OSError as e: return self.send(400, {"error": str(e)})
+        if r == "/api/code":
+            try: return self.send(200, {"code": code_generate(d)})
+            except (ValueError, RuntimeError, OSError) as e: return self.send(400, {"error": str(e)})
+        if r == "/api/codestate": return self.send(200, {"key": bool(code_key())})
         if r == "/api/aikey":
             k = str(d.get("key", "")).strip()
             if k and not re.match(r"^[A-Za-z0-9_.\-]{20,300}$", k): return self.send(400, {"error": "شكل المفتاح غير صحيح (انسخه كاملاً بدون مسافات)"})
@@ -1079,7 +1129,7 @@ details.help li{margin:3px 0}details.help code{background:#010409;border-radius:
 <div class="top"><b>لوحة تيرمكس</b><a href="intent:#Intent;package=com.termux;end">الطرفية ↗</a></div>
 <nav id="tabs">
  <button data-t="net">🌐 الشبكة</button><button data-t="device">📱 الجهاز</button><button data-t="dl">⬇ التحميل</button>
- <button data-t="files">📂 الملفات</button><button data-t="scrape">🕸 السحب</button><button data-t="more">📜 سكربتاتي</button>
+ <button data-t="files">📂 الملفات</button><button data-t="scrape">🕸 السحب</button><button data-t="code">🤖 البرمجة</button><button data-t="more">📜 سكربتاتي</button>
 </nav>
 <div class="dots" id="dots"></div>
 
@@ -1222,6 +1272,16 @@ details.help li{margin:3px 0}details.help code{background:#010409;border-radius:
  </div>
 </section>
 
+<section class="pane" id="p-code">
+ <h4>🤖 مساعد البرمجة</h4>
+ <div class="row"><input id="ck" type="password" autocomplete="off" placeholder="مفتاح Gemini الخاص بالبرمجة"><button class="btn" onclick="ckSave()">احفظ</button></div>
+ <div class="note" id="cks"></div>
+ <textarea id="cq" rows="3" style="width:100%" placeholder="اكتب ما تريد برمجته"></textarea>
+ <div class="row"><select id="cl" dir="ltr"><option value="python">Python</option><option value="bash">Bash</option></select><button class="btn" id="cg" onclick="cGen(false)">أرسل</button></div>
+ <textarea id="cc" rows="12" dir="ltr" spellcheck="false" autocapitalize="off" style="width:100%;font-family:monospace"></textarea>
+ <div class="row"><button class="btn" onclick="cRun()">▶ تشغيل</button><button class="btn s" onclick="cGen(true)">🔁 أصلح حسب النتيجة</button></div>
+ <div class="note">اقرأ الكود قبل تشغيله. عند الإرسال يصل طلبك والكود والنتيجة إلى Google.</div>
+</section>
 <section class="pane" id="p-more">
  <h4>⭐ أزراري</h4>
  <div class="grid" id="custom"></div>
@@ -1414,6 +1474,17 @@ async function mk(){if(!PK)return;const n=prompt('اسم المجلد الجدي
 async function choose(){if(!PK)return;if(!PK.writable)return alert('لا يمكن الحفظ في هذا المجلد');
  if(PKM=='scrape'){const r=await (await api("/api/config",{sdest:PK.path})).json();if(r.error)return alert(r.error);pk.hidden=true;st.textContent='نتائج السحب ستُحفظ في: '+PK.rel;return load();}localStorage.dest=PK.path;localStorage.destRel=PK.rel;saveCfg({dest:PK.path});showDest();pk.hidden=true;st.textContent='سيُحفظ في: '+PK.rel;dlList();}
 // ---------- التشغيل ----------
+let cLast="";
+async function ckState(){const r=await (await api("/api/codestate")).json();$('cks').textContent=r.key?'✔ المفتاح محفوظ على هاتفك':'لم يُحفظ مفتاح بعد';}
+async function ckSave(){const r=await (await api("/api/codekey",{key:$('ck').value.trim()})).json();if(r.error){$('cks').textContent=r.error;return;}$('ck').value='';ckState();}
+async function cGen(fix){if(fix&&!cLast){$('cks').textContent='شغّل الكود أولاً';return;}
+ $('cg').disabled=true;st.textContent='الذكاء الاصطناعي يكتب…';
+ try{const r=await (await api("/api/code",{prompt:$('cq').value,lang:$('cl').value,code:fix?$('cc').value:'',output:fix?cLast:''})).json();
+  if(r.error)say(' ⚠ '+r.error,'er');else{$('cc').value=r.code;cLast='';}}
+ finally{$('cg').disabled=false;st.textContent='جاهز';}}
+function cRun(){if(job||!confirm('تشغيل هذا الكود داخل Termux؟'))return;const n=o.textContent.length;
+ go('code',{code:$('cc').value,lang:$('cl').value},()=>{cLast=o.textContent.slice(n);});}
+ckState();
 async function go(id,p,after){
  if(job){st.textContent="يوجد أمر يعمل، أوقفه أولاً";return;}
  p=p||{target:tg.value.trim()};
